@@ -8,3 +8,6 @@ out
 *.pem
 service-account*.json
 firebase-adminsdk*.json
+
+tsconfig.tsbuildinfo
+*.backup
