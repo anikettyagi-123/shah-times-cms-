@@ -113,8 +113,6 @@ export default function TaxonomyManagement({ type }: Props) {
   }, [type, title]);
 
   useEffect(() => {
-    // Load taxonomy records when the management section opens.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     void loadItems();
   }, [loadItems]);
 

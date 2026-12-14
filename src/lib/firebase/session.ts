@@ -50,8 +50,8 @@ export async function getCmsUser(): Promise<CmsUser | null> {
       email: decoded.email ?? "",
       name: data.name ?? decoded.name ?? "",
       role: data.role as CmsRole,
-      reporterDesignation: typeof data.reporterDesignation === "string" ? data.reporterDesignation : undefined,
-      reporterBio: typeof data.reporterBio === "string" ? data.reporterBio : undefined,
+      reporterDesignation: data.reporterDesignation ?? "",
+      reporterBio: data.reporterBio ?? "",
     };
   } catch {
     return null;

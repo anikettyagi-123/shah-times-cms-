@@ -46,7 +46,9 @@ export default function LoginForm() {
         throw new Error(result.error || "Login failed.");
       }
 
-      await signOut(auth);
+      // Keep the Firebase client session active so browser-side Storage uploads
+      // can be authorized by Firebase Storage Rules. The CMS session cookie
+      // remains the server-side authorization for API routes.
 
       router.replace("/");
       router.refresh();

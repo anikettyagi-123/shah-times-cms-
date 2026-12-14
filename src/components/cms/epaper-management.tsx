@@ -17,9 +17,17 @@ import {
   X,
 } from "lucide-react";
 import * as pdfjs from "pdfjs-dist";
+import {
+  deleteObject,
+  getDownloadURL,
+  ref as storageRef,
+  uploadBytesResumable,
+} from "firebase/storage";
+import { storage } from "@/lib/firebase/client";
 import type { PDFDocumentProxy } from "pdfjs-dist/types/src/display/api";
 
 type Mode = "upload" | "clipping";
+type ExistingEpaper = { id: string; title: string; pdfUrl: string; status: string; mode: string; originalFileName: string; createdAt: string | null };
 type Rect = {
   id: string;
   x: number;
@@ -45,7 +53,7 @@ function makeId() {
 function blobFromCanvas(
   canvas: HTMLCanvasElement,
   type = "image/jpeg",
-  quality = 0.97
+  quality = 0.92
 ): Promise<Blob> {
   return new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
@@ -53,6 +61,19 @@ function blobFromCanvas(
       else reject(new Error("Could not create image."));
     }, type, quality);
   });
+}
+
+async function uploadDirectly(path: string, file: Blob, contentType: string) {
+  const fileRef = storageRef(storage, path);
+  const task = uploadBytesResumable(fileRef, file, { contentType });
+  await new Promise<void>((resolve, reject) => {
+    task.on("state_changed", undefined, reject, () => resolve());
+  });
+  return {
+    storagePath: path,
+    downloadUrl: await getDownloadURL(task.snapshot.ref),
+    ref: task.snapshot.ref,
+  };
 }
 
 export default function EpaperManagement() {
@@ -78,6 +99,24 @@ export default function EpaperManagement() {
   const [rendering, setRendering] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [previousEpapers, setPreviousEpapers] = useState<ExistingEpaper[]>([]);
+  const [listLoading, setListLoading] = useState(true);
+
+  const loadPreviousEpapers = useCallback(async () => {
+    setListLoading(true);
+    try {
+      const response = await fetch("/api/cms/epapers", { cache: "no-store" });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Unable to load previous e-papers.");
+      setPreviousEpapers(result.epapers ?? []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to load previous e-papers.");
+    } finally {
+      setListLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { void loadPreviousEpapers(); }, [loadPreviousEpapers]);
 
   useEffect(() => {
     pdfjs.GlobalWorkerOptions.workerSrc = new URL(
@@ -95,8 +134,7 @@ export default function EpaperManagement() {
       setError("");
       try {
         const page = await pdfDocument.getPage(pageNumber);
-        // Render at high resolution so saved clipping crops stay readable when zoomed.
-        const viewport = page.getViewport({ scale: 3 });
+        const viewport = page.getViewport({ scale: 1.5 });
         const canvas = canvasRef.current;
         if (!canvas || cancelled) return;
 
@@ -134,7 +172,7 @@ export default function EpaperManagement() {
         typeof next === "function" ? next(current) : next
       );
     },
-    [pageNumber]
+    []
   );
 
   function reset() {
@@ -183,21 +221,50 @@ export default function EpaperManagement() {
     setError("");
     setMessage("");
     try {
-      const form = new FormData();
-      form.append("title", title.trim());
-      form.append("mode", selectedMode);
-      form.append("pdf", file);
-
-      const response = await fetch("/api/cms/epapers", {
+      // Ask the server for a trusted document ID and storage path only.
+      const prepareResponse = await fetch("/api/cms/epapers", {
         method: "POST",
-        body: form,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: title.trim(),
+          mode: selectedMode,
+          originalFileName: file.name,
+          fileSize: file.size,
+          contentType: "application/pdf",
+        }),
       });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || "Unable to upload e-paper.");
+      const prepared = await prepareResponse.json();
+      if (!prepareResponse.ok) {
+        throw new Error(prepared.error || "Unable to prepare e-paper upload.");
+      }
 
-      setEpaperId(result.epaper.id);
+      const epaper = prepared.epaper;
+      const uploadedPdf = await uploadDirectly(
+        epaper.storagePath,
+        file,
+        "application/pdf"
+      );
+
+      // Only small metadata is sent through the Next.js API.
+      const completeResponse = await fetch("/api/cms/epapers", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          epaperId: epaper.id,
+          storagePath: uploadedPdf.storagePath,
+          pdfUrl: uploadedPdf.downloadUrl,
+        }),
+      });
+      const completed = await completeResponse.json();
+      if (!completeResponse.ok) {
+        await deleteObject(uploadedPdf.ref).catch(() => undefined);
+        throw new Error(completed.error || "Unable to finish e-paper upload.");
+      }
+
+      await loadPreviousEpapers();
+      setEpaperId(epaper.id);
       setMode(selectedMode);
-      setMessage("E-paper PDF uploaded successfully.");
+      setMessage("E-paper PDF uploaded directly to Firebase Storage.");
 
       if (selectedMode === "clipping") {
         const data = new Uint8Array(await file.arrayBuffer());
@@ -330,53 +397,95 @@ export default function EpaperManagement() {
     setMessage("");
     try {
       const pageBlob = await blobFromCanvas(canvasRef.current);
-      const form = new FormData();
-      form.append("epaperId", epaperId);
-      form.append("pageNumber", String(pageNumber));
-      form.append("pageImage", pageBlob, `page-${pageNumber}.jpg`);
-
-      const validRects = rectangles.filter((rect) => rect.width > 0.008 && rect.height > 0.008);
-      form.append(
-        "clippings",
-        JSON.stringify(
-          validRects.map(({ id, x, y, width, height }) => ({
-            id,
-            x,
-            y,
-            width,
-            height,
-          }))
-        )
+      const validRects = rectangles.filter(
+        (rect) => rect.width > 0.008 && rect.height > 0.008
       );
+      const saveId = makeId();
+      const uploadedRefs: Array<ReturnType<typeof storageRef>> = [];
 
-      for (const rect of validRects) {
-        const cropCanvas = document.createElement("canvas");
-        cropCanvas.width = Math.max(1, Math.round(rect.width * canvasRef.current.width));
-        cropCanvas.height = Math.max(1, Math.round(rect.height * canvasRef.current.height));
-        const context = cropCanvas.getContext("2d");
-        if (!context) throw new Error("Could not create clipping image.");
-        context.drawImage(
-          canvasRef.current,
-          Math.round(rect.x * canvasRef.current.width),
-          Math.round(rect.y * canvasRef.current.height),
-          cropCanvas.width,
-          cropCanvas.height,
-          0,
-          0,
-          cropCanvas.width,
-          cropCanvas.height
+      const pagePath =
+        `epapers/${epaperId}/pages/${pageNumber}/` +
+        `${saveId}-preview.jpg`;
+      const pageUpload = await uploadDirectly(pagePath, pageBlob, "image/jpeg");
+      uploadedRefs.push(pageUpload.ref);
+
+      const clippingUploads: Array<{
+        id: string;
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+        imageUrl: string;
+        storagePath: string;
+      }> = [];
+
+      try {
+        for (const rect of validRects) {
+          const cropCanvas = document.createElement("canvas");
+          cropCanvas.width = Math.max(
+            1,
+            Math.round(rect.width * canvasRef.current!.width)
+          );
+          cropCanvas.height = Math.max(
+            1,
+            Math.round(rect.height * canvasRef.current!.height)
+          );
+          const context = cropCanvas.getContext("2d");
+          if (!context) throw new Error("Could not create clipping image.");
+
+          context.drawImage(
+            canvasRef.current!,
+            Math.round(rect.x * canvasRef.current!.width),
+            Math.round(rect.y * canvasRef.current!.height),
+            cropCanvas.width,
+            cropCanvas.height,
+            0,
+            0,
+            cropCanvas.width,
+            cropCanvas.height
+          );
+
+          const blob = await blobFromCanvas(cropCanvas);
+          const path =
+            `epapers/${epaperId}/pages/${pageNumber}/clippings/` +
+            `${saveId}-${rect.id}.jpg`;
+          const uploaded = await uploadDirectly(path, blob, "image/jpeg");
+          uploadedRefs.push(uploaded.ref);
+
+          clippingUploads.push({
+            id: rect.id,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            imageUrl: uploaded.downloadUrl,
+            storagePath: uploaded.storagePath,
+          });
+        }
+
+        const response = await fetch("/api/cms/epapers/pages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            epaperId,
+            pageNumber,
+            pagePath: pageUpload.storagePath,
+            pageUrl: pageUpload.downloadUrl,
+            clippings: clippingUploads,
+          }),
+        });
+        const result = await response.json();
+        if (!response.ok) {
+          throw new Error(result.error || "Unable to save page.");
+        }
+      } catch (uploadError) {
+        await Promise.all(
+          uploadedRefs.map((uploadedRef) =>
+            deleteObject(uploadedRef).catch(() => undefined)
+          )
         );
-        // PNG avoids JPEG ringing around small Hindi newspaper text.
-        const blob = await blobFromCanvas(cropCanvas, "image/png");
-        form.append(`clipping_${rect.id}`, blob, `${rect.id}.png`);
+        throw uploadError;
       }
-
-      const response = await fetch("/api/cms/epapers/pages", {
-        method: "POST",
-        body: form,
-      });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || "Unable to save page.");
 
       setSavedPages((current) => current.includes(pageNumber) ? current : [...current, pageNumber]);
       setMessage(`Page ${pageNumber} saved with ${validRects.length} clipping(s).`);
@@ -450,6 +559,36 @@ export default function EpaperManagement() {
             </button>
           </div>
           {loading && <p className="mt-5 flex items-center gap-2 text-sm text-slate-600"><Loader2 className="animate-spin" size={17} />Uploading PDF...</p>}
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold text-slate-900">Previously Uploaded E-Papers</h2>
+              <p className="mt-1 text-sm text-slate-500">Your latest published newspaper editions.</p>
+            </div>
+            <button type="button" onClick={() => void loadPreviousEpapers()} className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50">Refresh</button>
+          </div>
+          {listLoading ? (
+            <p className="mt-5 flex items-center gap-2 text-sm text-slate-500"><Loader2 size={16} className="animate-spin" />Loading previous e-papers...</p>
+          ) : previousEpapers.length === 0 ? (
+            <p className="mt-5 rounded-xl bg-slate-50 p-4 text-sm text-slate-500">No published e-papers found yet.</p>
+          ) : (
+            <div className="mt-4 divide-y divide-slate-100">
+              {previousEpapers.map((paper) => (
+                <div key={paper.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-amber-50 text-amber-700"><FileText size={19} /></span>
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-semibold text-slate-800">{paper.title}</p>
+                      <p className="mt-1 text-xs text-slate-500">{paper.createdAt ? new Date(paper.createdAt).toLocaleString() : "Date unavailable"} · {paper.mode === "clipping" ? "Clipping edition" : "Full PDF"}</p>
+                    </div>
+                  </div>
+                  <a href={paper.pdfUrl} target="_blank" rel="noreferrer" className="rounded-lg border border-amber-200 px-3 py-2 text-sm font-medium text-amber-800 hover:bg-amber-50">View PDF</a>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </section>
     );

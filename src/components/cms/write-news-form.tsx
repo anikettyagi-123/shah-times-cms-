@@ -21,13 +21,13 @@ import {
   ZoomIn,
   Globe,
   Eye,
+  MapPin,
   Bold,
-  Underline,
   Italic,
+  Underline,
   List,
   ListOrdered,
   Image as ImageIcon,
-  ArrowLeft,
 } from "lucide-react";
 
 type CmsUser = {
@@ -35,8 +35,6 @@ type CmsUser = {
   email: string;
   name: string;
   role: "admin" | "verifier" | "reporter";
-  reporterDesignation?: string;
-  reporterBio?: string;
 };
 
 type Option = {
@@ -46,49 +44,22 @@ type Option = {
 
 type NewsAction = "draft" | "submit";
 
-type ExistingNews = {
-  id: string;
-  title: string;
-  slug: string;
-  category: string;
-  categoryId: string;
-  summary: string;
-  content: string;
-  contentHtml?: string;
-  tags: string[];
-  tagIds: string[];
-  imageUrl: string;
-  seo?: {
-    title?: string;
-    metaDescription?: string;
-    focusKeyword?: string;
-    ogTitle?: string;
-    ogDescription?: string;
-  };
-  reporterProfile?: { name?: string; designation?: string; bio?: string } | null;
-};
-
-function escapeEditorHtml(value: string) {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
-
-function contentAsHtml(item?: ExistingNews | null) {
-  if (!item) return "";
-  if (item.contentHtml) return item.contentHtml;
-  return item.content
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => `<p>${escapeEditorHtml(line)}</p>`)
-    .join("");
-}
-
 const MAX_IMAGE_SIZE = 5 * 1024 * 1024;
+
+const REPORTERS = [
+  {
+    id: "wasi-siddiqui",
+    name: "Wasi Siddiqui",
+    designation: "Shah Times Reporter",
+    bio: "",
+  },
+  {
+    id: "asif-khan",
+    name: "Asif Khan",
+    designation: "Shah Times Reporter",
+    bio: "शाह टाइम्स के वरिष्ठ संवाददाता। स्थानीय, राजनीतिक, अपराध, शिक्षा एवं सामाजिक विषयों पर नियमित रिपोर्टिंग।",
+  },
+] as const;
 
 function makeSlug(value: string) {
   return value
@@ -99,36 +70,36 @@ function makeSlug(value: string) {
     .slice(0, 120);
 }
 
-export default function WriteNewsForm({
-  user,
-  existingNews,
-  onCancel,
-  onSaved,
-}: {
-  user: CmsUser;
-  existingNews?: ExistingNews | null;
-  onCancel?: () => void;
-  onSaved?: () => void;
-}) {
-  const [title, setTitle] = useState(existingNews?.title ?? "");
-  const [slug, setSlug] = useState(existingNews?.slug ?? "");
-  const [slugEdited, setSlugEdited] = useState(Boolean(existingNews));
-  const [categoryId, setCategoryId] = useState(existingNews?.categoryId ?? "");
-  const [categoryName, setCategoryName] = useState(existingNews?.category ?? "");
-  const [summary, setSummary] = useState(existingNews?.summary ?? "");
-  const [content, setContent] = useState(existingNews?.content ?? "");
-  const [contentHtml, setContentHtml] = useState(contentAsHtml(existingNews));
-  const [existingImageUrl, setExistingImageUrl] = useState(existingNews?.imageUrl ?? "");
 
-  const [seoTitle, setSeoTitle] = useState(existingNews?.seo?.title ?? "");
-  const [metaDescription, setMetaDescription] = useState(existingNews?.seo?.metaDescription ?? "");
-  const [focusKeyword, setFocusKeyword] = useState(existingNews?.seo?.focusKeyword ?? "");
-  const [ogTitle, setOgTitle] = useState(existingNews?.seo?.ogTitle ?? "");
-  const [ogDescription, setOgDescription] = useState(existingNews?.seo?.ogDescription ?? "");
+function escapeEditorHtml(value: string) {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+}
+
+export default function WriteNewsForm({ user }: { user: CmsUser }) {
+  const [title, setTitle] = useState("");
+  const [slug, setSlug] = useState("");
+  const [slugEdited, setSlugEdited] = useState(false);
+  const [categoryId, setCategoryId] = useState("");
+  const [categoryName, setCategoryName] = useState("");
+  const [summary, setSummary] = useState("");
+  const [content, setContent] = useState("");
+  const contentEditorRef = useRef<HTMLDivElement>(null);
+  const inlineImageInputRef = useRef<HTMLInputElement>(null);
+  const [contentHtml, setContentHtml] = useState("");
+  const [reporterId, setReporterId] = useState<string>(REPORTERS[0].id);
+  const [locationText, setLocationText] = useState("");
+  const [locationCoordinates, setLocationCoordinates] = useState<{ latitude: number; longitude: number } | null>(null);
+  const [locationLoading, setLocationLoading] = useState(false);
+
+  const [seoTitle, setSeoTitle] = useState("");
+  const [metaDescription, setMetaDescription] = useState("");
+  const [focusKeyword, setFocusKeyword] = useState("");
+  const [ogTitle, setOgTitle] = useState("");
+  const [ogDescription, setOgDescription] = useState("");
 
   const [categories, setCategories] = useState<Option[]>([]);
   const [availableTags, setAvailableTags] = useState<Option[]>([]);
-  const [selectedTags, setSelectedTags] = useState<string[]>(existingNews?.tagIds ?? []);
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [tagSearch, setTagSearch] = useState("");
 
   const [image, setImage] = useState<File | null>(null);
@@ -136,7 +107,6 @@ export default function WriteNewsForm({
   const [cropOpen, setCropOpen] = useState(false);
   const [cropZoom, setCropZoom] = useState(1);
   const [croppedImage, setCroppedImage] = useState<File | null>(null);
-  const [croppedImagePreview, setCroppedImagePreview] = useState("");
   const [cropLoading, setCropLoading] = useState(false);
 
   const [loading, setLoading] = useState(false);
@@ -145,8 +115,16 @@ export default function WriteNewsForm({
   const [error, setError] = useState("");
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const inlineImageInputRef = useRef<HTMLInputElement>(null);
-  const contentEditorRef = useRef<HTMLDivElement>(null);
+  const imagePreviewRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (imagePreviewRef.current) {
+        URL.revokeObjectURL(imagePreviewRef.current);
+        imagePreviewRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -190,16 +168,6 @@ export default function WriteNewsForm({
     };
   }, []);
 
-  useEffect(() => {
-    if (!imagePreview) return;
-    return () => URL.revokeObjectURL(imagePreview);
-  }, [imagePreview]);
-
-  useEffect(() => {
-    if (!croppedImagePreview) return;
-    return () => URL.revokeObjectURL(croppedImagePreview);
-  }, [croppedImagePreview]);
-
   function toggleTag(id: string) {
     setSelectedTags((current) =>
       current.includes(id)
@@ -208,6 +176,14 @@ export default function WriteNewsForm({
           ? current
           : [...current, id]
     );
+  }
+
+  function clearImagePreview() {
+    if (imagePreviewRef.current) {
+      URL.revokeObjectURL(imagePreviewRef.current);
+      imagePreviewRef.current = null;
+    }
+    setImagePreview("");
   }
 
   function chooseImage(file?: File) {
@@ -226,10 +202,12 @@ export default function WriteNewsForm({
       return;
     }
 
+    clearImagePreview();
+    const previewUrl = URL.createObjectURL(file);
+    imagePreviewRef.current = previewUrl;
+    setImagePreview(previewUrl);
     setImage(file);
-    setImagePreview(URL.createObjectURL(file));
     setCroppedImage(null);
-    setCroppedImagePreview("");
     setCropZoom(1);
     setCropOpen(true);
   }
@@ -304,7 +282,6 @@ export default function WriteNewsForm({
       );
 
       setCroppedImage(output);
-      setCroppedImagePreview(URL.createObjectURL(output));
       setCropOpen(false);
     } catch (err) {
       setError(
@@ -312,50 +289,6 @@ export default function WriteNewsForm({
       );
     } finally {
       setCropLoading(false);
-    }
-  }
-
-  function syncEditorContent() {
-    const editor = contentEditorRef.current;
-    if (!editor) return;
-    setContentHtml(editor.innerHTML);
-    setContent(editor.innerText.replace(/\u00a0/g, " ").trim());
-  }
-
-  function runEditorCommand(command: string) {
-    contentEditorRef.current?.focus();
-    document.execCommand(command, false);
-    syncEditorContent();
-  }
-
-  async function uploadInlineImage(file?: File) {
-    if (!file) return;
-    setError("");
-    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > MAX_IMAGE_SIZE) {
-      setError("Inline image must be JPG, PNG or WEBP and no larger than 5 MB.");
-      return;
-    }
-
-    setLoading(true);
-    try {
-      const form = new FormData();
-      form.append("image", file);
-      const response = await fetch("/api/news/assets", { method: "POST", body: form });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || "Unable to upload inline image.");
-
-      contentEditorRef.current?.focus();
-      document.execCommand(
-        "insertHTML",
-        false,
-        `<p><img src="${String(result.url).replaceAll('"', "&quot;")}" alt="${escapeEditorHtml(file.name)}"></p><p><br></p>`
-      );
-      syncEditorContent();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to upload inline image.");
-    } finally {
-      setLoading(false);
-      if (inlineImageInputRef.current) inlineImageInputRef.current.value = "";
     }
   }
 
@@ -367,16 +300,14 @@ export default function WriteNewsForm({
     setCategoryName("");
     setSummary("");
     setContent("");
-    setContentHtml("");
-    setImagePreview("");
-    setCroppedImagePreview("");
-    if (contentEditorRef.current) contentEditorRef.current.innerHTML = "";
-    setExistingImageUrl("");
+    setReporterId(REPORTERS[0].id);
+    setLocationText("");
+    setLocationCoordinates(null);
     setSelectedTags([]);
     setTagSearch("");
     setImage(null);
+    clearImagePreview();
     setCroppedImage(null);
-    setCroppedImagePreview("");
     setSeoTitle("");
     setMetaDescription("");
     setFocusKeyword("");
@@ -384,6 +315,73 @@ export default function WriteNewsForm({
     setOgDescription("");
 
     if (fileInputRef.current) fileInputRef.current.value = "";
+  }
+
+  function captureDeviceLocation() {
+    if (!navigator.geolocation) {
+      setError("Location is not supported by this browser. Enter the location manually.");
+      return;
+    }
+
+    setLocationLoading(true);
+    setError("");
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        const latitude = position.coords.latitude;
+        const longitude = position.coords.longitude;
+        setLocationCoordinates({ latitude, longitude });
+        setLocationText((current) =>
+          current.trim() || `${latitude.toFixed(5)}, ${longitude.toFixed(5)}`
+        );
+        setLocationLoading(false);
+      },
+      (locationError) => {
+        setError(
+          locationError.code === locationError.PERMISSION_DENIED
+            ? "Location permission was denied. You can enter the location manually."
+            : "Unable to detect location. Please enter it manually."
+        );
+        setLocationLoading(false);
+      },
+      { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 }
+    );
+  }
+
+  function syncEditorContent() {
+    const editor = contentEditorRef.current;
+    if (!editor) return;
+    setContentHtml(editor.innerHTML);
+    setContent(editor.innerText.replace(/\\u00a0/g, " ").trim());
+  }
+
+  function runEditorCommand(command: string) {
+    contentEditorRef.current?.focus();
+    document.execCommand(command, false);
+    syncEditorContent();
+  }
+
+  async function uploadInlineImage(selected?: File) {
+    if (!selected) return;
+    if (!["image/jpeg", "image/png", "image/webp"].includes(selected.type) || selected.size > MAX_IMAGE_SIZE) {
+      setError("Inline image must be JPG, PNG or WEBP and no larger than 5 MB.");
+      return;
+    }
+    setLoading(true);
+    try {
+      const form = new FormData();
+      form.append("image", selected);
+      const response = await fetch("/api/news/assets", { method: "POST", body: form });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Unable to upload inline image.");
+      contentEditorRef.current?.focus();
+      document.execCommand("insertHTML", false, `<p><img src="${String(result.url).replaceAll('"', "&quot;")}" alt="${escapeEditorHtml(selected.name)}"></p><p><br></p>`);
+      syncEditorContent();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to upload inline image.");
+    } finally {
+      setLoading(false);
+      if (inlineImageInputRef.current) inlineImageInputRef.current.value = "";
+    }
   }
 
   async function saveNews(
@@ -402,7 +400,7 @@ export default function WriteNewsForm({
       return;
     }
 
-    if (!existingImageUrl && (!image || !croppedImage)) {
+    if (!image || !croppedImage) {
       setError("A featured image is required. Please choose and crop an image.");
       return;
     }
@@ -428,7 +426,7 @@ export default function WriteNewsForm({
       formData.append("category", categoryName);
       formData.append("summary", summary.trim());
       formData.append("content", content.trim());
-      formData.append("contentHtml", contentHtml);
+      formData.append("contentHtml", contentHtml || content.trim());
       formData.append("tags", JSON.stringify(selectedTags));
       formData.append("seoTitle", seoTitle.trim());
       formData.append("metaDescription", metaDescription.trim());
@@ -436,16 +434,18 @@ export default function WriteNewsForm({
       formData.append("ogTitle", ogTitle.trim());
       formData.append("ogDescription", ogDescription.trim());
       formData.append("action", action);
-      if (croppedImage) formData.append("image", croppedImage);
-      if (existingNews?.id) formData.append("id", existingNews.id);
+      formData.append("reporterId", reporterId);
+      formData.append("location", locationText.trim());
+      if (locationCoordinates) {
+        formData.append("latitude", String(locationCoordinates.latitude));
+        formData.append("longitude", String(locationCoordinates.longitude));
+      }
+      formData.append("image", croppedImage);
 
-      const response = await fetch(
-        existingNews?.id ? "/api/cms/news" : "/api/news",
-        {
-          method: existingNews?.id ? "PATCH" : "POST",
-          body: formData,
-        }
-      );
+      const response = await fetch("/api/news", {
+        method: "POST",
+        body: formData,
+      });
 
       const result = await response.json();
 
@@ -454,11 +454,7 @@ export default function WriteNewsForm({
       }
 
       setMessage(result.message || "News saved successfully.");
-      if (existingNews?.id) {
-        onSaved?.();
-      } else {
-        resetForm();
-      }
+      resetForm();
     } catch (err) {
       setError(
         err instanceof Error
@@ -489,21 +485,15 @@ export default function WriteNewsForm({
       <div className="news-editor-heading">
         <div>
           <span className="cms-eyebrow">EDITORIAL MANAGEMENT</span>
-          <h1>{existingNews ? "Edit News" : "Write News"}</h1>
-          <p>{existingNews ? "Update this article without changing its existing publication status." : "Create and prepare a news article for Shah Times."}</p>
+          <h1>Write News</h1>
+          <p>Create and prepare a news article for Shah Times.</p>
         </div>
 
         <div className="news-editor-author">
-          <span>Reporter byline preview</span>
-          <strong>{existingNews?.reporterProfile?.name || user.name || user.email}</strong>
-          <small>{existingNews?.reporterProfile?.designation || user.reporterDesignation || "Shah Times Reporter"}</small>
-          <small>{existingNews?.reporterProfile?.bio || user.reporterBio || "शाह टाइम्स के वरिष्ठ संवाददाता। स्थानीय, राजनीतिक, अपराध, शिक्षा एवं सामाजिक विषयों पर नियमित रिपोर्टिंग।"}</small>
+          <span>Author</span>
+          <strong>{user.name || user.email}</strong>
+          <small>{user.role}</small>
         </div>
-        {existingNews && onCancel && (
-          <button type="button" onClick={onCancel} className="inline-flex items-center gap-2 self-start rounded-xl border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50">
-            <ArrowLeft size={16} /> Back to news
-          </button>
-        )}
       </div>
 
       {message && (
@@ -533,9 +523,9 @@ export default function WriteNewsForm({
               <input
                 value={title}
                 onChange={(event) => {
-                  const nextTitle = event.target.value;
-                  setTitle(nextTitle);
-                  if (!slugEdited) setSlug(makeSlug(nextTitle));
+                  const value = event.target.value;
+                  setTitle(value);
+                  if (!slugEdited) setSlug(makeSlug(value));
                 }}
                 placeholder="Enter the Hindi news headline"
                 maxLength={180}
@@ -572,31 +562,23 @@ export default function WriteNewsForm({
               <small>{summary.length}/500 characters</small>
             </label>
 
-            <div className="news-field">
+            <label className="news-field">
               <span>Full News Content <b>*</b></span>
               <div className="overflow-hidden rounded-xl border border-slate-300 bg-white focus-within:border-amber-600 focus-within:ring-2 focus-within:ring-amber-100">
                 <div className="flex flex-wrap items-center gap-1 border-b border-slate-200 bg-slate-50 p-2">
-                  <button type="button" title="Bold" aria-label="Bold" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("bold")} className="rounded-lg p-2 text-slate-700 hover:bg-amber-100"><Bold size={17} /></button>
-                  <button type="button" title="Italic" aria-label="Italic" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("italic")} className="rounded-lg p-2 text-slate-700 hover:bg-amber-100"><Italic size={17} /></button>
-                  <button type="button" title="Underline" aria-label="Underline" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("underline")} className="rounded-lg p-2 text-slate-700 hover:bg-amber-100"><Underline size={17} /></button>
+                  <button type="button" title="Bold" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("bold")} className="rounded-lg p-2 text-slate-700 hover:bg-amber-100"><Bold size={17} /></button>
+                  <button type="button" title="Italic" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("italic")} className="rounded-lg p-2 text-slate-700 hover:bg-amber-100"><Italic size={17} /></button>
+                  <button type="button" title="Underline" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("underline")} className="rounded-lg p-2 text-slate-700 hover:bg-amber-100"><Underline size={17} /></button>
                   <span className="mx-1 h-6 w-px bg-slate-200" />
-                  <button type="button" title="Bulleted list" aria-label="Bulleted list" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("insertUnorderedList")} className="rounded-lg p-2 text-slate-700 hover:bg-amber-100"><List size={17} /></button>
-                  <button type="button" title="Numbered list" aria-label="Numbered list" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("insertOrderedList")} className="rounded-lg p-2 text-slate-700 hover:bg-amber-100"><ListOrdered size={17} /></button>
-                  <button type="button" title="Add image inside article" aria-label="Add image inside article" onMouseDown={(event) => event.preventDefault()} onClick={() => inlineImageInputRef.current?.click()} className="inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-100"><ImageIcon size={17} /> Insert image</button>
+                  <button type="button" title="Bulleted list" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("insertUnorderedList")} className="rounded-lg p-2 text-slate-700 hover:bg-amber-100"><List size={17} /></button>
+                  <button type="button" title="Numbered list" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("insertOrderedList")} className="rounded-lg p-2 text-slate-700 hover:bg-amber-100"><ListOrdered size={17} /></button>
+                  <button type="button" title="Insert image" onMouseDown={(event) => event.preventDefault()} onClick={() => inlineImageInputRef.current?.click()} className="inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-100"><ImageIcon size={17} /> Insert image</button>
                   <input ref={inlineImageInputRef} type="file" accept="image/jpeg,image/png,image/webp" className="hidden" onChange={(event) => void uploadInlineImage(event.target.files?.[0])} />
                 </div>
-                <div
-                  ref={contentEditorRef}
-                  contentEditable
-                  suppressContentEditableWarning
-                  onInput={syncEditorContent}
-                  dangerouslySetInnerHTML={{ __html: contentHtml }}
-                  data-placeholder="यहाँ पूरा समाचार लिखें..."
-                  className="news-rich-editor min-h-[320px] max-h-[720px] overflow-y-auto px-4 py-4 text-sm leading-8 text-slate-800 outline-none"
-                />
+                <div ref={contentEditorRef} contentEditable suppressContentEditableWarning onInput={syncEditorContent} onBlur={syncEditorContent} className="min-h-[400px] max-h-[700px] overflow-y-auto px-5 py-6 text-base leading-8 text-slate-800 outline-none [&_img]:my-4 [&_img]:max-w-full" data-placeholder="यहाँ पूरा समाचार लिखें..." />
               </div>
-              <small>{content.length}/50000 characters · Select text first, then choose Bold or Underline. Use Insert image to upload a photo inside the article.</small>
-            </div>
+              <small>{content.length}/50000 characters</small>
+            </label>
           </div>
 
           <div className="news-form-card">
@@ -615,7 +597,7 @@ export default function WriteNewsForm({
 
             {croppedImage ? (
               <div className="news-cropped-preview">
-                <img src={croppedImagePreview} alt="Cropped featured image preview" />
+                <img src={URL.createObjectURL(croppedImage)} alt="Cropped featured image preview" />
                 <div>
                   <strong>{croppedImage.name}</strong>
                   <span>16:9 · Cropped · Ready to upload</span>
@@ -624,27 +606,12 @@ export default function WriteNewsForm({
                     className="news-text-action"
                     onClick={() => {
                       setCroppedImage(null);
-                      setCroppedImagePreview("");
                       setImage(null);
-                      setImagePreview("");
+                      clearImagePreview();
                       if (fileInputRef.current) fileInputRef.current.value = "";
                     }}
                   >
                     <X size={15} /> Remove image
-                  </button>
-                </div>
-              </div>
-            ) : existingImageUrl ? (
-              <div className="news-cropped-preview">
-                <img src={existingImageUrl} alt="Current featured image" />
-                <div>
-                  <strong>Current featured image</strong>
-                  <span>Keep this image or replace it.</span>
-                  <button type="button" className="news-text-action" onClick={() => {
-                    setExistingImageUrl("");
-                    fileInputRef.current?.click();
-                  }}>
-                    <ImagePlus size={15} /> Replace image
                   </button>
                 </div>
               </div>
@@ -769,6 +736,59 @@ export default function WriteNewsForm({
               )}
             </label>
 
+            <label className="news-field">
+              <span>Reporter <b>*</b></span>
+              <select
+                value={reporterId}
+                onChange={(event) => setReporterId(event.target.value)}
+                required
+              >
+                {REPORTERS.map((reporter) => (
+                  <option key={reporter.id} value={reporter.id}>
+                    {reporter.name}
+                  </option>
+                ))}
+              </select>
+              <small>
+                {REPORTERS.find((reporter) => reporter.id === reporterId)?.designation}
+                {REPORTERS.find((reporter) => reporter.id === reporterId)?.bio
+                  ? ` · ${REPORTERS.find((reporter) => reporter.id === reporterId)?.bio}`
+                  : ""}
+              </small>
+            </label>
+
+            <div className="news-field">
+              <span>News Location</span>
+              <input
+                value={locationText}
+                onChange={(event) => {
+                  setLocationText(event.target.value);
+                  setLocationCoordinates(null);
+                }}
+                placeholder="Enter city, area or location"
+                maxLength={180}
+              />
+              <button
+                type="button"
+                className="news-text-action"
+                onClick={captureDeviceLocation}
+                disabled={locationLoading}
+              >
+                <MapPin size={15} />
+                {locationLoading ? "Detecting location..." : "Use device location"}
+              </button>
+              <small>
+                Location is optional. Browser permission is requested only when you press the location button.
+              </small>
+            </div>
+
+            <div className="news-workflow-note">
+              <strong>Report Time</strong>
+              <p>
+                The exact submission time will be recorded automatically when this news is saved or published.
+              </p>
+            </div>
+
             <div className="news-field">
               <span>Tags</span>
               <div className="news-tag-search">
@@ -808,45 +828,34 @@ export default function WriteNewsForm({
             <div className="news-workflow-note">
               <strong>Submission Workflow</strong>
               <p>
-                Save as Draft to continue later, or submit the article for
-                editorial verification.
+                {user.role === "admin"
+                  ? "Save as Draft to continue later, or publish the article immediately."
+                  : "Save as Draft to continue later, or submit the article for editorial verification."}
               </p>
               <span>Draft → Pending Verification → Approved → Published</span>
             </div>
 
-            {existingNews ? (
-              <button
-                type="submit"
-                data-action="draft"
-                className="news-submit-button news-review-button"
-                disabled={loading || optionsLoading}
-              >
-                <Save size={17} />
-                {loading ? "Saving..." : "Save Changes"}
-              </button>
-            ) : (
-              <>
-                <button
-                  type="submit"
-                  data-action="draft"
-                  className="news-submit-button news-draft-button"
-                  disabled={loading || optionsLoading}
-                >
-                  <Save size={17} />
-                  {loading ? "Saving..." : "Save as Draft"}
-                </button>
+            <button
+              type="submit"
+              data-action="draft"
+              className="news-submit-button news-draft-button"
+              disabled={loading || optionsLoading}
+            >
+              <Save size={17} />
+              {loading ? "Saving..." : "Save as Draft"}
+            </button>
 
-                <button
-                  type="submit"
-                  data-action="submit"
-                  className="news-submit-button news-review-button"
-                  disabled={loading || optionsLoading}
-                >
-                  <Send size={17} />
-                  {loading ? "Submitting..." : "Submit for Verification"}
-                </button>
-              </>
-            )}
+            <button
+              type="submit"
+              data-action="submit"
+              className="news-submit-button news-review-button"
+              disabled={loading || optionsLoading}
+            >
+              <Send size={17} />
+              {loading
+                ? user.role === "admin" ? "Publishing..." : "Submitting..."
+                : user.role === "admin" ? "Publish News" : "Submit for Verification"}
+            </button>
           </div>
 
           <div className="news-form-card news-seo-preview">
