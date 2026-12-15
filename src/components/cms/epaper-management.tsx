@@ -10,6 +10,7 @@ import {
   FileText,
   Loader2,
   MousePointer2,
+  Pencil,
   Plus,
   Save,
   Trash2,
@@ -23,7 +24,7 @@ import {
   ref as storageRef,
   uploadBytesResumable,
 } from "firebase/storage";
-import { storage } from "@/lib/firebase/client";
+import { auth, storage } from "@/lib/firebase/client";
 import type { PDFDocumentProxy } from "pdfjs-dist/types/src/display/api";
 
 type Mode = "upload" | "clipping";
@@ -64,6 +65,13 @@ function blobFromCanvas(
 }
 
 async function uploadDirectly(path: string, file: Blob, contentType: string) {
+  // Firebase Auth restores asynchronously after a page reload. Wait for it so
+  // Storage receives a valid request.auth rather than an anonymous upload.
+  await auth.authStateReady();
+  if (!auth.currentUser) {
+    throw new Error("Your Firebase sign-in has expired. Sign out of the CMS and sign in again before uploading.");
+  }
+  await auth.currentUser.getIdToken(true);
   const fileRef = storageRef(storage, path);
   const task = uploadBytesResumable(fileRef, file, { contentType });
   await new Promise<void>((resolve, reject) => {
@@ -76,7 +84,7 @@ async function uploadDirectly(path: string, file: Blob, contentType: string) {
   };
 }
 
-export default function EpaperManagement() {
+export default function EpaperManagement({ canManage = true }: { canManage?: boolean }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
@@ -101,6 +109,9 @@ export default function EpaperManagement() {
   const [error, setError] = useState("");
   const [previousEpapers, setPreviousEpapers] = useState<ExistingEpaper[]>([]);
   const [listLoading, setListLoading] = useState(true);
+  const [editingEpaperId, setEditingEpaperId] = useState("");
+  const [editingEpaperTitle, setEditingEpaperTitle] = useState("");
+  const [epaperActionId, setEpaperActionId] = useState("");
 
   const loadPreviousEpapers = useCallback(async () => {
     setListLoading(true);
@@ -117,6 +128,59 @@ export default function EpaperManagement() {
   }, []);
 
   useEffect(() => { void loadPreviousEpapers(); }, [loadPreviousEpapers]);
+
+  async function saveEpaperTitle(paper: ExistingEpaper) {
+    const nextTitle = editingEpaperTitle.trim();
+    if (!nextTitle || nextTitle.length > 180) {
+      setError("E-paper title must contain 1–180 characters.");
+      return;
+    }
+    setEpaperActionId(paper.id);
+    setError("");
+    try {
+      const response = await fetch("/api/cms/epapers", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: paper.id, title: nextTitle }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Unable to update e-paper title.");
+      setEditingEpaperId("");
+      setEditingEpaperTitle("");
+      setMessage(result.message || "E-paper title updated.");
+      await loadPreviousEpapers();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to update e-paper title.");
+    } finally {
+      setEpaperActionId("");
+    }
+  }
+
+  async function deleteEpaper(paper: ExistingEpaper) {
+    if (!window.confirm(`Permanently delete "${paper.title}" from Firebase, including the PDF, page previews and clippings?`)) return;
+    setEpaperActionId(paper.id);
+    setError("");
+    setMessage("");
+    try {
+      const response = await fetch("/api/cms/epapers", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: paper.id }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Unable to delete e-paper.");
+      if (editingEpaperId === paper.id) {
+        setEditingEpaperId("");
+        setEditingEpaperTitle("");
+      }
+      setMessage(result.message || "E-paper deleted.");
+      await loadPreviousEpapers();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to delete e-paper.");
+    } finally {
+      setEpaperActionId("");
+    }
+  }
 
   useEffect(() => {
     pdfjs.GlobalWorkerOptions.workerSrc = new URL(
@@ -220,6 +284,8 @@ export default function EpaperManagement() {
     setLoading(true);
     setError("");
     setMessage("");
+    let preparedEpaperId = "";
+    let uploadCompleted = false;
     try {
       // Ask the server for a trusted document ID and storage path only.
       const prepareResponse = await fetch("/api/cms/epapers", {
@@ -239,6 +305,7 @@ export default function EpaperManagement() {
       }
 
       const epaper = prepared.epaper;
+      preparedEpaperId = String(epaper.id ?? "");
       const uploadedPdf = await uploadDirectly(
         epaper.storagePath,
         file,
@@ -261,6 +328,7 @@ export default function EpaperManagement() {
         throw new Error(completed.error || "Unable to finish e-paper upload.");
       }
 
+      uploadCompleted = true;
       await loadPreviousEpapers();
       setEpaperId(epaper.id);
       setMode(selectedMode);
@@ -278,7 +346,19 @@ export default function EpaperManagement() {
         setMessage("E-paper uploaded and saved successfully.");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Something went wrong.");
+      if (preparedEpaperId && !uploadCompleted) {
+        await fetch("/api/cms/epapers", {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: preparedEpaperId }),
+        }).catch(() => undefined);
+      }
+      const code = typeof err === "object" && err !== null && "code" in err
+        ? String((err as { code?: unknown }).code ?? "")
+        : "";
+      setError(code === "storage/unauthorized"
+        ? "Firebase Storage rejected this upload. Publish the Storage Rules included with this project, then sign out of the CMS and sign in again."
+        : err instanceof Error ? err.message : "Something went wrong.");
     } finally {
       setLoading(false);
     }
@@ -577,14 +657,30 @@ export default function EpaperManagement() {
             <div className="mt-4 divide-y divide-slate-100">
               {previousEpapers.map((paper) => (
                 <div key={paper.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
-                  <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex min-w-0 flex-1 items-center gap-3">
                     <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-amber-50 text-amber-700"><FileText size={19} /></span>
-                    <div className="min-w-0">
-                      <p className="truncate text-sm font-semibold text-slate-800">{paper.title}</p>
+                    <div className="min-w-0 flex-1">
+                      {canManage && editingEpaperId === paper.id ? (
+                        <div className="flex flex-wrap gap-2">
+                          <input value={editingEpaperTitle} onChange={(event) => setEditingEpaperTitle(event.target.value)} maxLength={180} className="min-w-[180px] flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+                          <button type="button" disabled={epaperActionId === paper.id} onClick={() => void saveEpaperTitle(paper)} className="rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">Save</button>
+                          <button type="button" onClick={() => { setEditingEpaperId(""); setEditingEpaperTitle(""); }} className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-600">Cancel</button>
+                        </div>
+                      ) : (
+                        <p className="truncate text-sm font-semibold text-slate-800">{paper.title}</p>
+                      )}
                       <p className="mt-1 text-xs text-slate-500">{paper.createdAt ? new Date(paper.createdAt).toLocaleString() : "Date unavailable"} · {paper.mode === "clipping" ? "Clipping edition" : "Full PDF"}</p>
                     </div>
                   </div>
-                  <a href={paper.pdfUrl} target="_blank" rel="noreferrer" className="rounded-lg border border-amber-200 px-3 py-2 text-sm font-medium text-amber-800 hover:bg-amber-50">View PDF</a>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a href={paper.pdfUrl} target="_blank" rel="noreferrer" className="rounded-lg border border-amber-200 px-3 py-2 text-sm font-medium text-amber-800 hover:bg-amber-50">View PDF</a>
+                    {canManage && (
+                      <>
+                        <button type="button" onClick={() => { setEditingEpaperId(paper.id); setEditingEpaperTitle(paper.title); }} disabled={epaperActionId === paper.id} aria-label={`Edit ${paper.title}`} title="Edit title" className="rounded-lg border border-slate-300 p-2 text-slate-700 hover:bg-slate-50 disabled:opacity-50"><Pencil size={15} /></button>
+                        <button type="button" onClick={() => void deleteEpaper(paper)} disabled={epaperActionId === paper.id} aria-label={`Delete ${paper.title}`} title="Delete from Firebase" className="rounded-lg border border-red-200 p-2 text-red-600 hover:bg-red-50 disabled:opacity-50"><Trash2 size={15} /></button>
+                      </>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>

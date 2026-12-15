@@ -31,8 +31,13 @@ export async function GET() {
     const auth = await requireEditorialUser();
     if (!auth.user) return auth.response;
 
-    const snapshot = await adminDb.collection("liveNews").orderBy("createdAt", "desc").limit(100).get();
-    return NextResponse.json({ items: snapshot.docs.map(serialize) });
+    const snapshot = await adminDb.collection("liveNews").limit(500).get();
+    const items = snapshot.docs.map(serialize).sort((a, b) => {
+      const left = a.createdAt ? Date.parse(a.createdAt) : 0;
+      const right = b.createdAt ? Date.parse(b.createdAt) : 0;
+      return right - left;
+    });
+    return NextResponse.json({ items });
   } catch (error) {
     console.error("Live news loading failed:", error);
     return NextResponse.json({ error: "Unable to load live news updates." }, { status: 500 });

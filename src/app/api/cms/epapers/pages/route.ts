@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { FieldValue } from "firebase-admin/firestore";
-import { requireCmsUser } from "@/lib/firebase/session";
+import { getCmsUser } from "@/lib/firebase/session";
 import { adminDb, adminStorage } from "@/lib/firebase/admin";
 
 export const runtime = "nodejs";
 
-type Clipping = {
+type ClippingInput = {
   id: string;
   x: number;
   y: number;
@@ -17,67 +17,105 @@ type Clipping = {
 
 const MAX_IMAGE_SIZE = 10 * 1024 * 1024;
 const MAX_CLIPPINGS = 30;
-const ALLOWED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
 
-function isDownloadUrl(value: unknown): value is string {
-  return typeof value === "string" &&
-    value.startsWith("https://firebasestorage.googleapis.com/");
-}
+function isSafeImagePath(path: string, epaperId: string, pageNumber: number, clippingId?: string) {
+  const prefix = `epapers/${epaperId}/pages/${pageNumber}/`;
+  if (!path.startsWith(prefix) || path.includes("..") || path.startsWith("/")) return false;
 
-async function verifyUploadedImage(path: string, epaperId: string, pageNumber: number) {
-  const expectedPrefix = `epapers/${epaperId}/pages/${pageNumber}/`;
-  if (!path.startsWith(expectedPrefix) || path.includes("..")) {
-    throw new Error("Invalid Storage path for page image.");
+  if (clippingId) {
+    return new RegExp(
+      `^epapers/${epaperId}/pages/${pageNumber}/clippings/[A-Za-z0-9_-]{1,180}-${clippingId}\\.jpg$`
+    ).test(path);
   }
 
+  return new RegExp(
+    `^epapers/${epaperId}/pages/${pageNumber}/[A-Za-z0-9_-]{1,180}-preview\\.jpg$`
+  ).test(path);
+}
+
+function isValidDownloadUrl(urlValue: string, bucketName: string, path: string) {
+  try {
+    const url = new URL(urlValue);
+    return (
+      url.protocol === "https:" &&
+      url.hostname === "firebasestorage.googleapis.com" &&
+      url.pathname === `/v0/b/${bucketName}/o/${encodeURIComponent(path)}` &&
+      url.searchParams.get("alt") === "media" &&
+      Boolean(url.searchParams.get("token"))
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function verifyUploadedImage(path: string) {
   const [metadata] = await adminStorage.bucket().file(path).getMetadata();
   const size = Number(metadata.size ?? 0);
-  if (!ALLOWED_IMAGE_TYPES.includes(String(metadata.contentType ?? "")) ||
-      size <= 0 || size > MAX_IMAGE_SIZE) {
-    throw new Error("An uploaded image is invalid or exceeds 10 MB.");
+  if (metadata.contentType !== "image/jpeg" || size <= 0 || size > MAX_IMAGE_SIZE) {
+    throw new Error("An uploaded page or clipping image is missing, invalid, or exceeds 10 MB.");
   }
 }
 
 export async function POST(request: NextRequest) {
   try {
-    const user = await requireCmsUser();
-    const body = await request.json();
-
-    const epaperId = String(body.epaperId ?? "");
-    const pageNumber = Number(body.pageNumber);
-    const pagePath = String(body.pagePath ?? "");
-    const pageUrl = body.pageUrl;
-    const clippings = body.clippings as Clipping[];
-
-    if (!/^[A-Za-z0-9_-]{1,150}$/.test(epaperId) ||
-        !Number.isInteger(pageNumber) || pageNumber < 1 ||
-        !pagePath || !isDownloadUrl(pageUrl) ||
-        !pageUrl.includes(encodeURIComponent(pagePath))) {
-      return NextResponse.json({ error: "Invalid e-paper or page information." }, { status: 400 });
+    const user = await getCmsUser();
+    if (!user) {
+      return NextResponse.json({ error: "Please sign in to continue." }, { status: 401 });
     }
 
-    if (!Array.isArray(clippings) || clippings.length > MAX_CLIPPINGS) {
+    const body = await request.json().catch(() => null);
+    const epaperId = typeof body?.epaperId === "string" ? body.epaperId.trim() : "";
+    const pageNumber = Number(body?.pageNumber);
+    const pagePath = typeof body?.pagePath === "string" ? body.pagePath : "";
+    const pageUrl = typeof body?.pageUrl === "string" ? body.pageUrl : "";
+    const rawClippings = Array.isArray(body?.clippings) ? body.clippings : [];
+
+    if (
+      !/^[A-Za-z0-9_-]{1,150}$/.test(epaperId) ||
+      !Number.isInteger(pageNumber) ||
+      pageNumber < 1 ||
+      pageNumber > 5000
+    ) {
+      return NextResponse.json({ error: "Invalid e-paper or page number." }, { status: 400 });
+    }
+
+    if (
+      !isSafeImagePath(pagePath, epaperId, pageNumber) ||
+      !isValidDownloadUrl(pageUrl, adminStorage.bucket().name, pagePath)
+    ) {
+      return NextResponse.json({ error: "Invalid page preview upload details." }, { status: 400 });
+    }
+
+    if (rawClippings.length > MAX_CLIPPINGS) {
       return NextResponse.json({ error: `Maximum ${MAX_CLIPPINGS} clippings per page.` }, { status: 400 });
     }
 
-    const ids = new Set<string>();
-    for (const item of clippings) {
+    const clippings: ClippingInput[] = [];
+    const seenIds = new Set<string>();
+
+    for (const item of rawClippings) {
+      const id = typeof item?.id === "string" ? item.id : "";
+      const x = Number(item?.x);
+      const y = Number(item?.y);
+      const width = Number(item?.width);
+      const height = Number(item?.height);
+      const imageUrl = typeof item?.imageUrl === "string" ? item.imageUrl : "";
+      const storagePath = typeof item?.storagePath === "string" ? item.storagePath : "";
+
       if (
-        !item ||
-        typeof item.id !== "string" ||
-        !/^[a-zA-Z0-9_-]{1,80}$/.test(item.id) ||
-        ids.has(item.id) ||
-        ![item.x, item.y, item.width, item.height].every(
-          (value) => typeof value === "number" && Number.isFinite(value)
-        ) ||
-        item.x < 0 || item.y < 0 || item.width <= 0 || item.height <= 0 ||
-        item.x + item.width > 1.001 || item.y + item.height > 1.001 ||
-        !item.storagePath || !isDownloadUrl(item.imageUrl) ||
-        !item.imageUrl.includes(encodeURIComponent(item.storagePath))
+        !/^[A-Za-z0-9_-]{1,80}$/.test(id) ||
+        seenIds.has(id) ||
+        ![x, y, width, height].every(Number.isFinite) ||
+        x < 0 || y < 0 || width <= 0 || height <= 0 ||
+        x + width > 1.001 || y + height > 1.001 ||
+        !isSafeImagePath(storagePath, epaperId, pageNumber, id) ||
+        !isValidDownloadUrl(imageUrl, adminStorage.bucket().name, storagePath)
       ) {
-        return NextResponse.json({ error: "Invalid clipping details." }, { status: 400 });
+        return NextResponse.json({ error: "Invalid clipping coordinates or upload details." }, { status: 400 });
       }
-      ids.add(item.id);
+
+      seenIds.add(id);
+      clippings.push({ id, x, y, width, height, imageUrl, storagePath });
     }
 
     const epaperRef = adminDb.collection("epapers").doc(epaperId);
@@ -85,44 +123,55 @@ export async function POST(request: NextRequest) {
     if (!epaperSnapshot.exists) {
       return NextResponse.json({ error: "E-paper not found." }, { status: 404 });
     }
-    const epaper = epaperSnapshot.data()!;
-    if (epaper.createdBy !== user.uid && user.role !== "admin" && user.role !== "verifier") {
-      return NextResponse.json({ error: "You cannot edit this e-paper." }, { status: 403 });
+
+    const epaper = epaperSnapshot.data() ?? {};
+    if (
+      epaper.createdBy !== user.uid &&
+      user.role !== "admin" &&
+      user.role !== "verifier"
+    ) {
+      return NextResponse.json({ error: "You cannot add clippings to this e-paper." }, { status: 403 });
     }
 
-    await verifyUploadedImage(pagePath, epaperId, pageNumber);
-    for (const item of clippings) {
-      const expectedPrefix = `epapers/${epaperId}/pages/${pageNumber}/clippings/`;
-      if (!item.storagePath.startsWith(expectedPrefix) || item.storagePath.includes("..")) {
-        return NextResponse.json({ error: "Invalid clipping Storage path." }, { status: 400 });
-      }
-      await verifyUploadedImage(item.storagePath, epaperId, pageNumber);
+    if (epaper.status !== "published") {
+      return NextResponse.json({ error: "The e-paper PDF must finish uploading before pages can be saved." }, { status: 409 });
     }
+
+    // Verify every direct browser upload on the server before writing its URL
+    // into Firestore. This prevents missing or forged object links.
+    await verifyUploadedImage(pagePath);
+    await Promise.all(clippings.map((item) => verifyUploadedImage(item.storagePath)));
 
     const pageRef = epaperRef.collection("pages").doc(`page-${pageNumber}`);
-    const oldPage = await pageRef.get();
-    const oldClippings = await pageRef.collection("clippings").get();
-    const oldPaths: string[] = [];
+    const [oldPage, oldClippings] = await Promise.all([
+      pageRef.get(),
+      pageRef.collection("clippings").get(),
+    ]);
 
-    if (oldPage.exists && oldPage.data()?.storagePath) {
-      oldPaths.push(String(oldPage.data()!.storagePath));
-    }
+    const oldPaths = new Set<string>();
+    const oldPagePath = oldPage.data()?.storagePath;
+    if (typeof oldPagePath === "string" && oldPagePath) oldPaths.add(oldPagePath);
     oldClippings.docs.forEach((doc) => {
       const path = doc.data().storagePath;
-      if (path) oldPaths.push(String(path));
+      if (typeof path === "string" && path) oldPaths.add(path);
     });
 
     const batch = adminDb.batch();
-    batch.set(pageRef, {
-      pageNumber,
-      previewUrl: pageUrl,
-      storagePath: pagePath,
-      clippingCount: clippings.length,
-      updatedBy: user.uid,
-      updatedAt: FieldValue.serverTimestamp(),
-    }, { merge: true });
+    batch.set(
+      pageRef,
+      {
+        pageNumber,
+        previewUrl: pageUrl,
+        storagePath: pagePath,
+        clippingCount: clippings.length,
+        updatedBy: user.uid,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
 
     oldClippings.docs.forEach((doc) => batch.delete(doc.ref));
+
     for (const item of clippings) {
       batch.set(pageRef.collection("clippings").doc(item.id), {
         id: item.id,
@@ -132,26 +181,32 @@ export async function POST(request: NextRequest) {
         height: item.height,
         imageUrl: item.imageUrl,
         storagePath: item.storagePath,
+        updatedBy: user.uid,
         updatedAt: FieldValue.serverTimestamp(),
       });
     }
+
     batch.update(epaperRef, { updatedAt: FieldValue.serverTimestamp() });
     await batch.commit();
 
-    await Promise.all(oldPaths.map(async (path) => {
-      try { await adminStorage.bucket().file(path).delete(); } catch { /* Ignore stale files. */ }
+    // Only remove the previous assets after the new metadata has committed.
+    await Promise.all([...oldPaths].map(async (path) => {
+      try { await adminStorage.bucket().file(path).delete(); } catch {
+        // Ignore already-removed files so the metadata replacement remains successful.
+      }
     }));
 
     return NextResponse.json({
       success: true,
       pageNumber,
       clippingCount: clippings.length,
-      message: "Page and clippings saved successfully.",
+      message: "Page preview and clippings saved successfully.",
     });
   } catch (error) {
-    console.error("E-paper page metadata save error:", error);
-    return NextResponse.json({
-      error: error instanceof Error ? error.message : "Unable to save page.",
-    }, { status: 500 });
+    console.error("E-paper page save error:", error);
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Unable to save page." },
+      { status: 500 }
+    );
   }
 }

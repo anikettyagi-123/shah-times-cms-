@@ -172,7 +172,7 @@ export default function SpecialCoverageManager() {
           <div>
             <label className="mb-2 flex items-center gap-2 text-sm font-semibold text-slate-800"><ImagePlus size={16} />Cover image <span className="text-red-500">*</span></label>
             <input id="special-coverage-cover" type="file" accept="image/jpeg,image/png,image/webp" required onChange={(event) => setCoverImage(event.target.files?.[0] ?? null)} className="block w-full cursor-pointer rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3 text-sm text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-900 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-white" />
-            <p className="mt-1 text-xs text-slate-500">JPG, PNG or WEBP · Maximum 5 MB.</p>
+            <p className="mt-1 text-xs text-slate-500">JPG, PNG or WEBP · Maximum 4 MB.</p>
             {coverImage && <p className="mt-2 text-xs text-emerald-700">{coverImage.name} selected</p>}
           </div>
           <button type="submit" disabled={saving || !title.trim() || !coverImage} className="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-5 py-3 text-sm font-semibold text-white hover:bg-slate-700 disabled:opacity-50">

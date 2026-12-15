@@ -10,6 +10,11 @@ import WriteNewsForm from "@/components/cms/write-news-form";
 import CategoryManagement from "./category-management";
 import TagManagement from "./tag-management";
 import EpaperManagement from "@/components/cms/epaper-management";
+import NewsManagement, { type ManagedNews } from "@/components/cms/news-management";
+import YoutubeMediaManager from "@/components/cms/youtube-media-manager";
+import LiveNewsManager from "@/components/cms/live-news-manager";
+import SpecialCoverageManager from "@/components/cms/special-coverage-manager";
+import AdminAccountsManager from "@/components/cms/admin-accounts-manager";
 
 import {
   Activity,
@@ -79,6 +84,7 @@ const navigation: NavItem[] = [
   { label: "Reporters", icon: Users, group: "People & Access", roles: adminOnly },
   { label: "Verifier Accounts", icon: ShieldCheck, group: "People & Access", roles: adminOnly },
   { label: "Reporter Applications", icon: UserRound, group: "People & Access", roles: adminOnly },
+  { label: "Admin Accounts", icon: ShieldCheck, group: "People & Access", roles: adminOnly },
 
   { label: "Categories", icon: Tags, group: "Website Management", roles: adminOnly },
   { label: "Tags", icon: Tags, group: "Website Management", roles: adminOnly },
@@ -95,6 +101,8 @@ const contentTypes = [
   { name: "Upload Video", description: "Submit a YouTube video link", icon: Video },
   { name: "Add Short", description: "Submit a YouTube Shorts link", icon: Film },
   { name: "Upload E-paper", description: "Upload PDF and create clippings", icon: BookOpen },
+  { name: "Live News", description: "Publish a live ticker update", icon: Radio },
+  { name: "Special Coverage", description: "Group multiple stories under one cover", icon: Star },
 ];
 
 const groups = [
@@ -119,6 +127,8 @@ export default function CmsDashboard({ user }: { user: CmsUser }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [loggingOut, setLoggingOut] = useState(false);
+  const [editingNews, setEditingNews] = useState<ManagedNews | null>(null);
+  const [newsReturnPage, setNewsReturnPage] = useState("All News");
 
   const visibleNavigation = navigation.filter((item) =>
     item.roles.includes(user.role)
@@ -132,9 +142,22 @@ export default function CmsDashboard({ user }: { user: CmsUser }) {
     user.name?.trim() || user.email.split("@")[0] || getRoleLabel(user.role);
 
   function navigate(label: string) {
+    if (label !== "Write News") setEditingNews(null);
     setActivePage(label);
     setMobileOpen(false);
     setSearch("");
+  }
+
+  function handleEditNews(item: ManagedNews) {
+    setNewsReturnPage(activePage === "Published News" ? "Published News" : activePage === "Drafts" ? "Drafts" : "All News");
+    setEditingNews(item);
+    setActivePage("Write News");
+    setMobileOpen(false);
+  }
+
+  function finishNewsEdit() {
+    setEditingNews(null);
+    setActivePage(newsReturnPage);
   }
 
   async function handleLogout() {
@@ -151,7 +174,10 @@ export default function CmsDashboard({ user }: { user: CmsUser }) {
         throw new Error("Logout failed. Please try again.");
       }
 
-      await signOut(auth);
+      // Clear both the server session cookie and the Firebase browser session.
+      await signOut(auth).catch((error) => {
+        console.warn("Firebase client sign-out did not finish:", error);
+      });
       router.replace("/login");
       router.refresh();
     } catch (error) {
@@ -320,13 +346,35 @@ export default function CmsDashboard({ user }: { user: CmsUser }) {
           {activePage === "Dashboard" ? (
             <DashboardHome onNavigate={navigate} role={user.role} />
           ) : activePage === "Write News" ? (
-            <WriteNewsForm user={user} />
+            <WriteNewsForm
+              key={editingNews?.id ?? "new-news"}
+              user={user}
+              existingNews={editingNews}
+              onCancel={editingNews ? finishNewsEdit : undefined}
+              onSaved={editingNews ? finishNewsEdit : undefined}
+            />
+          ) : activePage === "All News" ? (
+            <NewsManagement scope="all" onEdit={handleEditNews} />
+          ) : activePage === "Published News" ? (
+            <NewsManagement scope="published" onEdit={handleEditNews} />
+          ) : activePage === "Drafts" ? (
+            <NewsManagement scope="drafts" onEdit={handleEditNews} />
+          ) : activePage === "Videos" ? (
+            <YoutubeMediaManager kind="video" />
+          ) : activePage === "YouTube Shorts" ? (
+            <YoutubeMediaManager kind="short" />
+          ) : activePage === "Live News" ? (
+            <LiveNewsManager />
+          ) : activePage === "Special Coverage" ? (
+            <SpecialCoverageManager />
+          ) : activePage === "Admin Accounts" && user.role === "admin" ? (
+            <AdminAccountsManager />
           ) : activePage === "Categories" && user.role === "admin" ? (
             <CategoryManagement />
           ) : activePage === "Tags" && user.role === "admin" ? (
             <TagManagement />
           ) : activePage === "E-paper" ? (
-            <EpaperManagement />
+            <EpaperManagement canManage={user.role !== "reporter"} />
           ) : (
             <section className="cms-placeholder">
               <div className="cms-placeholder-icon">
@@ -366,17 +414,11 @@ export default function CmsDashboard({ user }: { user: CmsUser }) {
 type DashboardNewsItem = {
   id: string;
   title: string;
-  slug: string;
-  category: string;
   status: string;
-  authorName: string;
-  reporterName: string;
-  location: string;
   createdAt: number;
-  publishedAt: number;
 };
 
-type DashboardPayload = {
+type DashboardData = {
   totals: {
     totalNews: number;
     pendingVerification: number;
@@ -384,41 +426,7 @@ type DashboardPayload = {
     activeReporters: number;
   };
   recentNews: DashboardNewsItem[];
-  publishedNews: DashboardNewsItem[];
 };
-
-function DashboardNewsRows({
-  items,
-  emptyText,
-  loading,
-}: {
-  items: DashboardNewsItem[];
-  emptyText: string;
-  loading: boolean;
-}) {
-  if (loading) return <div className="cms-news-list-empty">Loading news…</div>;
-  if (items.length === 0) return <div className="cms-news-list-empty">{emptyText}</div>;
-
-  return (
-    <div className="cms-dashboard-news-list">
-      {items.map((item) => (
-        <article className="cms-dashboard-news-row" key={item.id}>
-          <div className="cms-dashboard-news-copy">
-            <strong>{item.title}</strong>
-            <span>
-              {[item.category, item.reporterName || item.authorName, item.location]
-                .filter(Boolean).join(" · ")}
-            </span>
-            <small>{item.createdAt ? new Date(item.createdAt).toLocaleString() : "Date not available"}</small>
-          </div>
-          <span className={`cms-news-status cms-news-status-${item.status.replace(/[^a-z0-9_-]/gi, "")}`}>
-            {item.status.replaceAll("_", " ")}
-          </span>
-        </article>
-      ))}
-    </div>
-  );
-}
 
 function DashboardHome({
   onNavigate,
@@ -427,38 +435,47 @@ function DashboardHome({
   onNavigate: (label: string) => void;
   role: CmsRole;
 }) {
-  const [data, setData] = useState<DashboardPayload | null>(null);
+  const [dashboardData, setDashboardData] = useState<DashboardData | null>(null);
   const [dashboardLoading, setDashboardLoading] = useState(true);
   const [dashboardError, setDashboardError] = useState("");
 
   useEffect(() => {
-    let active = true;
-    fetch("/api/cms/dashboard", { cache: "no-store" })
-      .then(async (response) => {
-        const result = await response.json();
-        if (!response.ok) throw new Error(result.error || "Unable to load dashboard.");
-        if (active) setData(result as DashboardPayload);
-      })
-      .catch((error) => {
-        if (active) setDashboardError(
-          error instanceof Error ? error.message : "Unable to load dashboard."
-        );
-      })
-      .finally(() => {
-        if (active) setDashboardLoading(false);
-      });
-    return () => { active = false; };
+    let cancelled = false;
+
+    async function loadDashboard() {
+      setDashboardLoading(true);
+      setDashboardError("");
+      try {
+        const response = await fetch("/api/cms/dashboard", {
+          method: "GET",
+          cache: "no-store",
+          headers: { Accept: "application/json" },
+        });
+        const payload = await response.json();
+        if (!response.ok) {
+          throw new Error(payload?.error || "Unable to load dashboard statistics.");
+        }
+        if (!cancelled) setDashboardData(payload as DashboardData);
+      } catch (error) {
+        if (!cancelled) {
+          setDashboardError(error instanceof Error ? error.message : "Unable to load dashboard statistics.");
+        }
+      } finally {
+        if (!cancelled) setDashboardLoading(false);
+      }
+    }
+
+    void loadDashboard();
+    return () => { cancelled = true; };
   }, []);
 
+  const totals = dashboardData?.totals;
   const stats = [
-    { label: "Total News", value: data?.totals.totalNews ?? "—", detail: "All newsroom articles", icon: Newspaper },
-    { label: "Awaiting Verification", value: data?.totals.pendingVerification ?? "—", detail: "Pending submissions", icon: Clock3 },
-    { label: "Published News", value: data?.totals.publishedNews ?? "—", detail: "Live articles", icon: CheckCircle2 },
-    { label: "Active Reporters", value: data?.totals.activeReporters ?? "—", detail: "Approved accounts", icon: Users },
+    { label: "Total News", value: totals ? String(totals.totalNews) : dashboardLoading ? "…" : "—", detail: "All news articles in Firebase", icon: Newspaper },
+    { label: "Awaiting Verification", value: totals ? String(totals.pendingVerification) : dashboardLoading ? "…" : "—", detail: "Submissions awaiting review", icon: Clock3 },
+    { label: "Published News", value: totals ? String(totals.publishedNews) : dashboardLoading ? "…" : "—", detail: "Published articles", icon: CheckCircle2 },
+    { label: "Active Reporters", value: totals ? String(totals.activeReporters) : dashboardLoading ? "…" : "—", detail: "Active reporter accounts", icon: Users },
   ];
-  const visibleStats = role === "reporter"
-    ? stats.filter((stat) => stat.label !== "Active Reporters")
-    : stats;
 
   return (
     <>
@@ -475,8 +492,9 @@ function DashboardHome({
         </div>
       </div>
 
-      <div className="cms-stats-grid">
-          {visibleStats.map((stat) => {
+      {role !== "reporter" && (
+        <div className="cms-stats-grid">
+          {stats.map((stat) => {
             const Icon = stat.icon;
 
             return (
@@ -493,10 +511,7 @@ function DashboardHome({
               </article>
             );
           })}
-      </div>
-
-      {dashboardError && (
-        <div className="cms-dashboard-load-error">{dashboardError}</div>
+        </div>
       )}
 
       <div className="cms-dashboard-grid">
@@ -520,7 +535,11 @@ function DashboardHome({
                     ? "Videos"
                     : item.name === "Add Short"
                       ? "YouTube Shorts"
-                      : "E-paper";
+                      : item.name === "Live News"
+                        ? "Live News"
+                        : item.name === "Special Coverage"
+                          ? "Special Coverage"
+                          : "E-paper";
 
               return (
                 <button
@@ -546,18 +565,40 @@ function DashboardHome({
             <div className="cms-panel-header">
               <div>
                 <h2>Verification Queue</h2>
-                <p>Content requiring editorial review</p>
+                <p>Latest newsroom submissions</p>
               </div>
               <ShieldCheck size={21} />
             </div>
 
-            <div className="cms-empty-state">
-              <div className="cms-empty-icon">
-                <CheckCircle2 size={25} />
+            {dashboardError ? (
+              <div className="cms-empty-state">
+                <strong>Dashboard data could not be loaded</strong>
+                <span>{dashboardError}</span>
+                <button className="cms-text-button" onClick={() => window.location.reload()}>Retry</button>
               </div>
-              <strong>{dashboardLoading ? "Loading verification queue" : `${data?.totals.pendingVerification ?? 0} items awaiting verification`}</strong>
-              <span>Open the verification queue to review pending submissions.</span>
-            </div>
+            ) : dashboardLoading ? (
+              <div className="cms-empty-state">
+                <Clock3 size={24} />
+                <span>Loading newsroom statistics…</span>
+              </div>
+            ) : (dashboardData?.recentNews?.length ?? 0) > 0 ? (
+              <div className="cms-dashboard-recent-list">
+                {dashboardData!.recentNews.slice(0, 5).map((item) => (
+                  <div className="cms-dashboard-recent-item" key={item.id}>
+                    <div>
+                      <strong>{item.title || "Untitled news"}</strong>
+                      <span>{item.status.replaceAll("_", " ")}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="cms-empty-state">
+                <div className="cms-empty-icon"><CheckCircle2 size={25} /></div>
+                <strong>No news articles yet</strong>
+                <span>New submissions will appear here.</span>
+              </div>
+            )}
 
             <button
               className="cms-text-button"
@@ -582,8 +623,8 @@ function DashboardHome({
               <div className="cms-empty-icon">
                 <Clock3 size={25} />
               </div>
-              <strong>{dashboardLoading ? "Loading your submissions" : `${data?.totals.totalNews ?? 0} news item(s) in your account`}</strong>
-              <span>Your submissions and publishing status are shown in the news lists below.</span>
+              <strong>Your submissions will appear here</strong>
+              <span>Submission status will be connected to Firebase.</span>
             </div>
 
             <button
@@ -594,48 +635,6 @@ function DashboardHome({
             </button>
           </section>
         )}
-      </div>
-
-      <div className="cms-dashboard-news-grid">
-        <section className="cms-panel cms-dashboard-news-panel">
-          <div className="cms-panel-header">
-            <div>
-              <h2>{role === "reporter" ? "My News" : "All News"}</h2>
-              <p>Latest articles submitted to the newsroom</p>
-            </div>
-            <Newspaper size={21} />
-          </div>
-          <DashboardNewsRows
-            loading={dashboardLoading}
-            items={data?.recentNews ?? []}
-            emptyText="No news articles have been created yet."
-          />
-          {role !== "reporter" && (
-            <button className="cms-text-button" onClick={() => onNavigate("All News")}>
-              View all news <ArrowUpRight size={15} />
-            </button>
-          )}
-        </section>
-
-        <section className="cms-panel cms-dashboard-news-panel">
-          <div className="cms-panel-header">
-            <div>
-              <h2>Published News</h2>
-              <p>Recently published articles</p>
-            </div>
-            <CheckCircle2 size={21} />
-          </div>
-          <DashboardNewsRows
-            loading={dashboardLoading}
-            items={data?.publishedNews ?? []}
-            emptyText="No articles have been published yet."
-          />
-          {role !== "reporter" && (
-            <button className="cms-text-button" onClick={() => onNavigate("Published News")}>
-              View published news <ArrowUpRight size={15} />
-            </button>
-          )}
-        </section>
       </div>
 
       {role !== "reporter" && (

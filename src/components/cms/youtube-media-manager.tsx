@@ -180,7 +180,7 @@ export default function YoutubeMediaManager({ kind }: { kind: MediaKind }) {
           <div>
             <label className="mb-2 flex items-center gap-2 text-sm font-semibold text-slate-800"><ImagePlus size={16} /> Optional thumbnail image</label>
             <input id={`media-thumbnail-${kind}`} type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => setThumbnail(event.target.files?.[0] ?? null)} className="block w-full cursor-pointer rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3 text-sm text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-900 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-white" />
-            <p className="mt-1 text-xs text-slate-500">JPG, PNG or WEBP · Maximum 5 MB. Uploading one replaces the YouTube thumbnail.</p>
+            <p className="mt-1 text-xs text-slate-500">JPG, PNG or WEBP · Maximum 4 MB. Uploading one replaces the YouTube thumbnail.</p>
             {thumbnail && <p className="mt-2 text-xs text-emerald-700">{thumbnail.name} selected</p>}
           </div>
           {error && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}

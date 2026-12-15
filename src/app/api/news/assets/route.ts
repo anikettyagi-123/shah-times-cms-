@@ -5,7 +5,7 @@ import { adminStorage } from "@/lib/firebase/admin";
 
 export const runtime = "nodejs";
 
-const MAX_IMAGE_SIZE = 5 * 1024 * 1024;
+const MAX_IMAGE_SIZE = 4 * 1024 * 1024;
 const TYPES: Record<string, string> = {
   "image/jpeg": "jpg",
   "image/png": "png",
@@ -28,7 +28,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Choose an image to insert into the article." }, { status: 400 });
     }
     if (!TYPES[image.type] || image.size > MAX_IMAGE_SIZE) {
-      return NextResponse.json({ error: "Inline images must be JPG, PNG or WEBP and no larger than 5 MB." }, { status: 400 });
+      return NextResponse.json({ error: "Inline images must be JPG, PNG or WEBP and no larger than 4 MB." }, { status: 400 });
     }
 
     const path = `news/${user.uid}/inline/${randomUUID()}.${TYPES[image.type]}`;

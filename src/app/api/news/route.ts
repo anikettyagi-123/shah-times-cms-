@@ -4,28 +4,16 @@ import { randomUUID } from "crypto";
 import { FieldValue } from "firebase-admin/firestore";
 import { getCmsUser } from "@/lib/firebase/session";
 import { adminDb, adminStorage } from "@/lib/firebase/admin";
+import { richHtmlToText, sanitizeNewsHtml } from "@/lib/news-rich-content";
 
 export const runtime = "nodejs";
 
-const MAX_IMAGE_SIZE = 5 * 1024 * 1024;
+const MAX_IMAGE_SIZE = 4 * 1024 * 1024;
 const ALLOWED_IMAGE_TYPES = [
   "image/jpeg",
   "image/png",
   "image/webp",
 ];
-
-const REPORTERS: Record<string, { name: string; designation: string; bio: string }> = {
-  "wasi-siddiqui": {
-    name: "Wasi Siddiqui",
-    designation: "Shah Times Reporter",
-    bio: "",
-  },
-  "asif-khan": {
-    name: "Asif Khan",
-    designation: "Shah Times Reporter",
-    bio: "शाह टाइम्स के वरिष्ठ संवाददाता। स्थानीय, राजनीतिक, अपराध, शिक्षा एवं सामाजिक विषयों पर नियमित रिपोर्टिंग।",
-  },
-};
 
 function makeSlug(value: string) {
   return value
@@ -42,6 +30,51 @@ function isActive(
   return data?.active !== false && data?.status !== "inactive";
 }
 
+const IMPORTANT_DEFAULT_TAGS = [
+  "ब्रेकिंग न्यूज़",
+  "ताज़ा खबर",
+  "मुख्य खबर",
+  "मुख्य समाचार",
+  "बड़ी खबर",
+  "ताज़ा अपडेट",
+  "विशेष रिपोर्ट",
+  "एक्सक्लूसिव",
+  "लाइव अपडेट",
+];
+
+async function getTagsWithDefaults() {
+  const collection = adminDb.collection("tags");
+  const snapshot = await collection.get();
+  const existing = new Set(
+    snapshot.docs.map((doc) => String(doc.data().name ?? "").trim().toLocaleLowerCase())
+  );
+  const existingIds = new Set(snapshot.docs.map((doc) => doc.id));
+  const batch = adminDb.batch();
+  let changed = false;
+
+  for (const name of IMPORTANT_DEFAULT_TAGS) {
+    if (existing.has(name.toLocaleLowerCase())) continue;
+    let id = `default-${Buffer.from(name).toString("base64url")}`;
+    if (existingIds.has(id)) id = `${id}-${randomUUID().slice(0, 8)}`;
+    existingIds.add(id);
+    batch.set(collection.doc(id), {
+      name,
+      active: true,
+      isBuiltIn: true,
+      createdBy: "system",
+      updatedBy: "system",
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    existing.add(name.toLocaleLowerCase());
+    changed = true;
+  }
+
+  if (!changed) return snapshot;
+  await batch.commit();
+  return collection.get();
+}
+
 export async function GET() {
   try {
     const user = await getCmsUser();
@@ -55,7 +88,7 @@ export async function GET() {
 
     const [categorySnapshot, tagSnapshot] = await Promise.all([
       adminDb.collection("categories").get(),
-      adminDb.collection("tags").get(),
+      getTagsWithDefaults(),
     ]);
 
     const categories = categorySnapshot.docs
@@ -106,8 +139,10 @@ export async function POST(request: NextRequest) {
     const slug = makeSlug(String(formData.get("slug") ?? ""));
     const categoryId = String(formData.get("categoryId") ?? "").trim();
     const summary = String(formData.get("summary") ?? "").trim();
-    const content = String(formData.get("content") ?? "").trim();
-    const contentHtml = String(formData.get("contentHtml") ?? content).slice(0, 200000);
+    const submittedContent = String(formData.get("content") ?? "").trim();
+    const rawContentHtml = String(formData.get("contentHtml") ?? "");
+    const contentHtml = rawContentHtml ? sanitizeNewsHtml(rawContentHtml) : "";
+    const content = contentHtml ? richHtmlToText(contentHtml) : submittedContent;
 
     const seoTitle = String(formData.get("seoTitle") ?? "").trim();
     const metaDescription = String(
@@ -123,13 +158,6 @@ export async function POST(request: NextRequest) {
 
     const action = String(formData.get("action") ?? "draft");
     const image = formData.get("image");
-    const reporterId = String(formData.get("reporterId") ?? "");
-    const reporter = REPORTERS[reporterId];
-    const location = String(formData.get("location") ?? "").trim().slice(0, 180);
-    const latitudeRaw = formData.get("latitude");
-    const longitudeRaw = formData.get("longitude");
-    const latitude = latitudeRaw === null ? null : Number(latitudeRaw);
-    const longitude = longitudeRaw === null ? null : Number(longitudeRaw);
 
     if (!title || !slug || !categoryId || !summary || !content) {
       return NextResponse.json(
@@ -138,26 +166,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (!reporter) {
-      return NextResponse.json(
-        { error: "Please select a valid reporter." },
-        { status: 400 }
-      );
-    }
-
-    if (
-      (latitude !== null || longitude !== null) &&
-      (!Number.isFinite(latitude) || !Number.isFinite(longitude) ||
-        latitude! < -90 || latitude! > 90 || longitude! < -180 || longitude! > 180)
-    ) {
-      return NextResponse.json(
-        { error: "Invalid location coordinates." },
-        { status: 400 }
-      );
-    }
-
     if (title.length > 180 || slug.length > 120 ||
-        summary.length > 500 || content.length > 50000) {
+        summary.length > 500 || content.length > 50000 || contentHtml.length > 120000) {
       return NextResponse.json(
         { error: "One or more article fields exceed the allowed length." },
         { status: 400 }
@@ -200,7 +210,7 @@ export async function POST(request: NextRequest) {
 
     if (image.size > MAX_IMAGE_SIZE) {
       return NextResponse.json(
-        { error: "Featured image size must be 5 MB or less." },
+        { error: "Featured image size must be 4 MB or less." },
         { status: 400 }
       );
     }
@@ -307,8 +317,6 @@ export async function POST(request: NextRequest) {
       `https://firebasestorage.googleapis.com/v0/b/${bucketName}/o/` +
       `${encodeURIComponent(filePath)}?alt=media&token=${downloadToken}`;
 
-    // Admin-submitted articles are published immediately. Reporter/verifier
-    // submissions keep the existing verification workflow.
     const status =
       action === "submit"
         ? user.role === "admin" ? "published" : "pending_verification"
@@ -327,6 +335,12 @@ export async function POST(request: NextRequest) {
       summary,
       content,
       contentHtml,
+      reporterProfile: {
+        uid: user.uid,
+        name: user.name || user.email || "Shah Times Reporter",
+        designation: user.reporterDesignation || "Shah Times Reporter",
+        bio: user.reporterBio || "शाह टाइम्स के वरिष्ठ संवाददाता। स्थानीय, राजनीतिक, अपराध, शिक्षा एवं सामाजिक विषयों पर नियमित रिपोर्टिंग।",
+      },
       imageUrl,
       imagePath: filePath,
 
@@ -344,28 +358,18 @@ export async function POST(request: NextRequest) {
       authorName: user.name || user.email,
       authorEmail: user.email,
 
-      reporter: {
-        id: reporterId,
-        name: reporter.name,
-        designation: reporter.designation,
-        bio: reporter.bio,
-      },
-      location: location || null,
-      locationCoordinates:
-        latitude !== null && longitude !== null
-          ? { latitude, longitude }
-          : null,
-
       createdAt: FieldValue.serverTimestamp(),
-      reportedAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
 
-      ...(status === "pending_verification"
-        ? { submittedAt: FieldValue.serverTimestamp() }
-        : {}),
       ...(status === "published"
-        ? { publishedAt: FieldValue.serverTimestamp() }
-        : {}),
+        ? {
+            publishedAt: FieldValue.serverTimestamp(),
+            publishedBy: user.uid,
+            publishedByName: user.name || user.email,
+          }
+        : action === "submit"
+          ? { submittedAt: FieldValue.serverTimestamp() }
+          : {}),
     });
 
     return NextResponse.json({

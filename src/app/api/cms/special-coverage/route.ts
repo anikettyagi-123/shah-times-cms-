@@ -6,7 +6,7 @@ import { adminDb, adminStorage } from "@/lib/firebase/admin";
 
 export const runtime = "nodejs";
 
-const MAX_COVER_IMAGE_SIZE = 5 * 1024 * 1024;
+const MAX_COVER_IMAGE_SIZE = 4 * 1024 * 1024;
 const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
 async function requireEditorialUser() {
@@ -31,8 +31,8 @@ export async function GET() {
     if (!auth.user) return auth.response;
 
     const [coverageSnapshot, newsSnapshot] = await Promise.all([
-      adminDb.collection("specialCoverage").orderBy("createdAt", "desc").limit(100).get(),
-      adminDb.collection("news").orderBy("createdAt", "desc").limit(300).get(),
+      adminDb.collection("specialCoverage").limit(300).get(),
+      adminDb.collection("news").limit(1000).get(),
     ]);
 
     const coverages = coverageSnapshot.docs.map((doc) => {
@@ -47,6 +47,8 @@ export async function GET() {
       };
     });
 
+    coverages.sort((a, b) => (b.createdAt ? Date.parse(b.createdAt) : 0) - (a.createdAt ? Date.parse(a.createdAt) : 0));
+
     const news = newsSnapshot.docs.map((doc) => {
       const data = doc.data();
       return {
@@ -60,6 +62,8 @@ export async function GET() {
         createdAt: serializeDate(data.createdAt),
       };
     });
+
+    news.sort((a, b) => (b.createdAt ? Date.parse(b.createdAt) : 0) - (a.createdAt ? Date.parse(a.createdAt) : 0));
 
     return NextResponse.json({ coverages, news });
   } catch (error) {
@@ -86,7 +90,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Please choose a cover image." }, { status: 400 });
     }
     if (!ALLOWED_IMAGE_TYPES.has(coverImage.type) || coverImage.size > MAX_COVER_IMAGE_SIZE) {
-      return NextResponse.json({ error: "Cover image must be JPG, PNG or WEBP and no larger than 5 MB." }, { status: 400 });
+      return NextResponse.json({ error: "Cover image must be JPG, PNG or WEBP and no larger than 4 MB." }, { status: 400 });
     }
 
     const extension = coverImage.type === "image/jpeg" ? "jpg" : coverImage.type.split("/")[1];

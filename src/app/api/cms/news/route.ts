@@ -7,7 +7,7 @@ import { richHtmlToText, sanitizeNewsHtml } from "@/lib/news-rich-content";
 
 export const runtime = "nodejs";
 
-const MAX_IMAGE_SIZE = 5 * 1024 * 1024;
+const MAX_IMAGE_SIZE = 4 * 1024 * 1024;
 const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const REPORTER_BIO = "शाह टाइम्स के वरिष्ठ संवाददाता। स्थानीय, राजनीतिक, अपराध, शिक्षा एवं सामाजिक विषयों पर नियमित रिपोर्टिंग।";
 
@@ -117,15 +117,32 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: "You can only view your own drafts here." }, { status: 403 });
     }
 
-    const snapshot = await adminDb.collection("news").orderBy("createdAt", "desc").limit(250).get();
-    let docs = snapshot.docs;
+    // Read the collection without orderBy so legacy documents that predate
+    // createdAt are not silently excluded from All News / Published News.
+    const snapshot = await adminDb.collection("news").limit(1000).get();
+    let docs = [...snapshot.docs].sort((a, b) => {
+      const left = a.data().createdAt?.toMillis?.() ?? 0;
+      const right = b.data().createdAt?.toMillis?.() ?? 0;
+      return right - left;
+    });
+
+    const publishedStatuses = new Set(["published", "approved", "live"]);
+    const isPublishedDocument = (data: { status?: unknown; isPublished?: boolean; published?: boolean }) =>
+      publishedStatuses.has(String(data.status ?? "").toLowerCase())
+      || data.isPublished === true
+      || data.published === true;
 
     if (auth.user.role === "reporter") {
-      docs = docs.filter((doc) => doc.data().authorUid === auth.user!.uid && doc.data().status === "draft");
+      docs = docs.filter((doc) =>
+        doc.data().authorUid === auth.user!.uid
+        && !isPublishedDocument(doc.data())
+      );
     } else if (scope === "published") {
-      docs = docs.filter((doc) => doc.data().status === "published");
+      docs = docs.filter((doc) => isPublishedDocument(doc.data()));
     } else if (scope === "drafts") {
-      docs = docs.filter((doc) => doc.data().status === "draft");
+      // Legacy records may use pending_verification, submitted, rejected or
+      // pending_review rather than the newer exact "draft" status.
+      docs = docs.filter((doc) => !isPublishedDocument(doc.data()));
     }
 
     const items = docs.map((doc) => {
@@ -147,7 +164,10 @@ export async function GET(request: NextRequest) {
         reporterProfile: data.reporterProfile ?? null,
         authorUid: String(data.authorUid ?? ""),
         authorName: String(data.authorName ?? ""),
-        status: String(data.status ?? "draft"),
+        status: String(
+          data.status
+          ?? (data.isPublished === true || data.published === true ? "published" : "draft")
+        ),
         createdAt: dateValue(data.createdAt),
         updatedAt: dateValue(data.updatedAt),
       };
@@ -167,6 +187,40 @@ export async function PATCH(request: NextRequest) {
   try {
     const auth = await currentUser();
     if (!auth.user) return auth.response;
+
+    const contentType = request.headers.get("content-type") ?? "";
+    if (contentType.includes("application/json")) {
+      if (auth.user.role !== "admin" && auth.user.role !== "verifier") {
+        return NextResponse.json({ error: "Only an administrator or verifier can change publication status." }, { status: 403 });
+      }
+      const body = await request.json().catch(() => null);
+      const id = typeof body?.id === "string" ? body.id.trim() : "";
+      const status = typeof body?.status === "string" ? body.status.trim().toLowerCase() : "";
+      if (!id || id.includes("/") || !["published", "draft"].includes(status)) {
+        return NextResponse.json({ error: "Invalid article or publication status." }, { status: 400 });
+      }
+      const ref = adminDb.collection("news").doc(id);
+      const existing = await ref.get();
+      if (!existing.exists) return NextResponse.json({ error: "News article not found." }, { status: 404 });
+      await ref.update({
+        status,
+        isPublished: status === "published",
+        published: status === "published",
+        ...(status === "published" ? {
+          publishedAt: FieldValue.serverTimestamp(),
+          publishedBy: auth.user.uid,
+          publishedByName: auth.user.name || auth.user.email,
+        } : {}),
+        updatedBy: auth.user.uid,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      return NextResponse.json({
+        success: true,
+        id,
+        status,
+        message: status === "published" ? "News published successfully." : "News moved back to drafts.",
+      });
+    }
 
     const form = await request.formData();
     const id = String(form.get("id") ?? "").trim();
@@ -204,7 +258,7 @@ export async function PATCH(request: NextRequest) {
 
     if (image instanceof File && image.size > 0) {
       if (!ALLOWED_IMAGE_TYPES.has(image.type) || image.size > MAX_IMAGE_SIZE) {
-        return NextResponse.json({ error: "Featured image must be JPG, PNG or WEBP and no larger than 5 MB." }, { status: 400 });
+        return NextResponse.json({ error: "Featured image must be JPG, PNG or WEBP and no larger than 4 MB." }, { status: 400 });
       }
 
       const extension = image.type === "image/jpeg" ? "jpg" : image.type.split("/")[1];
@@ -262,5 +316,81 @@ export async function PATCH(request: NextRequest) {
       try { await adminStorage.bucket().file(newImagePath).delete(); } catch {}
     }
     return NextResponse.json({ error: "Unable to update this news article." }, { status: 500 });
+  }
+}
+
+
+export async function DELETE(request: NextRequest) {
+  try {
+    const auth = await currentUser();
+    if (!auth.user) return auth.response;
+    if (auth.user.role !== "admin" && auth.user.role !== "verifier") {
+      return NextResponse.json({ error: "Only an administrator or verifier can delete news." }, { status: 403 });
+    }
+
+    const body = await request.json().catch(() => null);
+    const id = typeof body?.id === "string" ? body.id.trim() : "";
+    if (!id || id.includes("/")) {
+      return NextResponse.json({ error: "Invalid news article." }, { status: 400 });
+    }
+
+    const ref = adminDb.collection("news").doc(id);
+    const snapshot = await ref.get();
+    if (!snapshot.exists) {
+      return NextResponse.json({ error: "News article not found." }, { status: 404 });
+    }
+
+    const data = snapshot.data() ?? {};
+    await ref.delete();
+
+    // Remove references from special-coverage groups so the website cannot
+    // retain a dangling link to a deleted story.
+    const coverages = await adminDb.collection("specialCoverage").get();
+    const batch = adminDb.batch();
+    let changed = false;
+    for (const coverage of coverages.docs) {
+      const currentIds = Array.isArray(coverage.data().newsIds) ? coverage.data().newsIds : [];
+      if (currentIds.includes(id)) {
+        batch.update(coverage.ref, {
+          newsIds: currentIds.filter((newsId: unknown) => newsId !== id),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        changed = true;
+      }
+    }
+    if (changed) await batch.commit();
+
+    const imagePaths = new Set<string>();
+    const featuredPath = typeof data.imagePath === "string" ? data.imagePath : "";
+    if (featuredPath) imagePaths.add(featuredPath);
+
+    // Inline editor images are stored below news/{uid}/inline/. Recover their
+    // object paths from the saved HTML so deleting an article also removes
+    // the uploaded inline images rather than leaving orphaned Storage files.
+    const html = String(data.contentHtml ?? "");
+    const storageUrlPattern = /https:\/\/firebasestorage\.googleapis\.com\/v0\/b\/[^/]+\/o\/([^?"'\s)]+)/g;
+    for (const match of html.matchAll(storageUrlPattern)) {
+      try {
+        const objectPath = decodeURIComponent(match[1]);
+        if (objectPath.startsWith("news/") && !objectPath.includes("..")) {
+          imagePaths.add(objectPath);
+        }
+      } catch {
+        // Ignore malformed image URLs; the article and other files still delete.
+      }
+    }
+
+    for (const imagePath of imagePaths) {
+      try {
+        await adminStorage.bucket().file(imagePath).delete();
+      } catch (error) {
+        console.warn("Deleted news image cleanup failed:", imagePath, error);
+      }
+    }
+
+    return NextResponse.json({ success: true, message: "News article and its uploaded images deleted from Firebase." });
+  } catch (error) {
+    console.error("News deletion failed:", error);
+    return NextResponse.json({ error: "Unable to delete this news article." }, { status: 500 });
   }
 }

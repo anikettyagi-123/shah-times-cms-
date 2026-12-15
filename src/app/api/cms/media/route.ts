@@ -7,7 +7,7 @@ import { adminDb, adminStorage } from "@/lib/firebase/admin";
 export const runtime = "nodejs";
 
 type MediaKind = "video" | "short";
-const MAX_THUMBNAIL_SIZE = 5 * 1024 * 1024;
+const MAX_THUMBNAIL_SIZE = 4 * 1024 * 1024;
 const ALLOWED_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
 function getKind(value: string | null): MediaKind | null {
@@ -81,11 +81,16 @@ export async function GET(request: NextRequest) {
 
     const snapshot = await adminDb
       .collection(kind === "video" ? "videos" : "shorts")
-      .orderBy("createdAt", "desc")
-      .limit(100)
+      .limit(500)
       .get();
 
-    return NextResponse.json({ items: snapshot.docs.map(serialize) });
+    const items = snapshot.docs.map(serialize).sort((a, b) => {
+      const left = a.createdAt ? Date.parse(a.createdAt) : 0;
+      const right = b.createdAt ? Date.parse(b.createdAt) : 0;
+      return right - left;
+    });
+
+    return NextResponse.json({ items });
   } catch (error) {
     console.error("Media loading failed:", error);
     return NextResponse.json({ error: "Unable to load media." }, { status: 500 });
@@ -120,7 +125,7 @@ export async function POST(request: NextRequest) {
     if (thumbnail instanceof File && thumbnail.size > 0) {
       if (!ALLOWED_TYPES.has(thumbnail.type) || thumbnail.size > MAX_THUMBNAIL_SIZE) {
         return NextResponse.json(
-          { error: "Thumbnail must be JPG, PNG or WEBP and no larger than 5 MB." },
+          { error: "Thumbnail must be JPG, PNG or WEBP and no larger than 4 MB." },
           { status: 400 }
         );
       }
@@ -224,7 +229,7 @@ export async function PATCH(request: NextRequest) {
     if (thumbnail instanceof File && thumbnail.size > 0) {
       if (!ALLOWED_TYPES.has(thumbnail.type) || thumbnail.size > MAX_THUMBNAIL_SIZE) {
         return NextResponse.json(
-          { error: "Thumbnail must be JPG, PNG or WEBP and no larger than 5 MB." },
+          { error: "Thumbnail must be JPG, PNG or WEBP and no larger than 4 MB." },
           { status: 400 }
         );
       }
