@@ -46,10 +46,16 @@ async function readTags(tagIds: string[]) {
 }
 
 async function parseArticleForm(form: FormData) {
-  const title = String(form.get("title") ?? "").trim();
+  const rawTitleHtml = String(form.get("titleHtml") ?? "");
+  const titleHtml = rawTitleHtml ? sanitizeNewsHtml(rawTitleHtml) : "";
+  const title = (titleHtml ? richHtmlToText(titleHtml) : String(form.get("title") ?? "").trim()).trim();
   const slug = makeSlug(String(form.get("slug") ?? ""));
   const categoryId = String(form.get("categoryId") ?? "").trim();
-  const summary = String(form.get("summary") ?? "").trim();
+  const rawSummaryHtml = String(form.get("summaryHtml") ?? "");
+  const summaryHtml = rawSummaryHtml ? sanitizeNewsHtml(rawSummaryHtml) : "";
+  const summary = (summaryHtml ? richHtmlToText(summaryHtml) : String(form.get("summary") ?? "").trim()).trim();
+  const reporterName = String(form.get("reporterName") ?? "").trim();
+  const location = String(form.get("location") ?? "").trim();
   const rawHtml = String(form.get("contentHtml") ?? "");
   const contentHtml = rawHtml ? sanitizeNewsHtml(rawHtml) : "";
   const content = contentHtml ? richHtmlToText(contentHtml) : String(form.get("content") ?? "").trim();
@@ -68,10 +74,24 @@ async function parseArticleForm(form: FormData) {
     return { error: "Invalid tag selection." } as const;
   }
 
-  if (!title || !slug || !categoryId || !summary || !content) {
-    return { error: "Please complete the headline, category, summary and article content." } as const;
+  if (!title || !slug || !categoryId || !summary || !content || !reporterName) {
+    return { error: "Please complete the headline, reporter, category, summary and article content." } as const;
   }
-  if (title.length > 180 || slug.length > 120 || summary.length > 500 || content.length > 50000 || contentHtml.length > 120000) {
+  if (!["Wasi Siddiqui", "Asif Khan", "Shah Times Reporter"].includes(reporterName)) {
+    return { error: "Please select a valid reporter." } as const;
+  }
+  if (location.length > 160) {
+    return { error: "Location must be 160 characters or fewer." } as const;
+  }
+  if (
+    title.length > 180 ||
+    titleHtml.length > 12000 ||
+    slug.length > 120 ||
+    summary.length > 500 ||
+    summaryHtml.length > 30000 ||
+    content.length > 50000 ||
+    contentHtml.length > 120000
+  ) {
     return { error: "One or more article fields exceed the allowed length." } as const;
   }
   if (seoTitle.length > 180 || metaDescription.length > 300 || focusKeyword.length > 100 || ogTitle.length > 180 || ogDescription.length > 300) {
@@ -90,7 +110,8 @@ async function parseArticleForm(form: FormData) {
 
   return {
     value: {
-      title, slug, categoryId, category, summary, content, contentHtml,
+      title, titleHtml, slug, categoryId, category, summary, summaryHtml,
+      content, contentHtml, reporterName, location,
       tags, tagIds,
       seo: {
         title: seoTitle || title,
@@ -150,10 +171,12 @@ export async function GET(request: NextRequest) {
       return {
         id: doc.id,
         title: String(data.title ?? ""),
+        titleHtml: String(data.titleHtml ?? ""),
         slug: String(data.slug ?? ""),
         category: String(data.category ?? ""),
         categoryId: String(data.categoryId ?? ""),
         summary: String(data.summary ?? ""),
+        summaryHtml: String(data.summaryHtml ?? ""),
         content: String(data.content ?? ""),
         contentHtml: String(data.contentHtml ?? ""),
         tags: Array.isArray(data.tags) ? data.tags : [],
@@ -162,6 +185,11 @@ export async function GET(request: NextRequest) {
         imagePath: String(data.imagePath ?? ""),
         seo: data.seo ?? {},
         reporterProfile: data.reporterProfile ?? null,
+        reporterName: String(data.reporterName ?? data.reporterProfile?.name ?? ""),
+        location: String(data.location ?? ""),
+        viewCount: Number.isSafeInteger(data.viewCount) && data.viewCount >= 0
+          ? data.viewCount
+          : 0,
         authorUid: String(data.authorUid ?? ""),
         authorName: String(data.authorName ?? ""),
         status: String(
@@ -195,13 +223,44 @@ export async function PATCH(request: NextRequest) {
       }
       const body = await request.json().catch(() => null);
       const id = typeof body?.id === "string" ? body.id.trim() : "";
-      const status = typeof body?.status === "string" ? body.status.trim().toLowerCase() : "";
-      if (!id || id.includes("/") || !["published", "draft"].includes(status)) {
-        return NextResponse.json({ error: "Invalid article or publication status." }, { status: 400 });
+      if (!id || id.includes("/")) {
+        return NextResponse.json({ error: "Invalid news article." }, { status: 400 });
       }
+
       const ref = adminDb.collection("news").doc(id);
       const existing = await ref.get();
       if (!existing.exists) return NextResponse.json({ error: "News article not found." }, { status: 404 });
+
+      // All News can update the website's manually maintained view count.
+      // Keep this separate from publication-status changes so the existing
+      // status workflow and permissions remain unchanged.
+      if (Object.prototype.hasOwnProperty.call(body ?? {}, "viewCount")) {
+        const viewCount = body.viewCount;
+        if (!Number.isSafeInteger(viewCount) || viewCount < 0 || viewCount > 2_147_483_647) {
+          return NextResponse.json({ error: "View count must be a whole number between 0 and 2,147,483,647." }, { status: 400 });
+        }
+
+        await ref.update({
+          viewCount,
+          viewCountUpdatedAt: FieldValue.serverTimestamp(),
+          viewCountUpdatedBy: auth.user.uid,
+          updatedBy: auth.user.uid,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        return NextResponse.json({
+          success: true,
+          id,
+          viewCount,
+          message: "View count updated successfully.",
+        });
+      }
+
+      const status = typeof body?.status === "string" ? body.status.trim().toLowerCase() : "";
+      if (!["published", "draft"].includes(status)) {
+        return NextResponse.json({ error: "Invalid publication status." }, { status: 400 });
+      }
+
       await ref.update({
         status,
         isPublished: status === "published",
@@ -283,15 +342,19 @@ export async function PATCH(request: NextRequest) {
       oldImagePath = String(existingData.imagePath ?? "");
     }
 
-    const reporterProfile = existingData.reporterProfile ?? {
-      uid: existingData.authorUid ?? auth.user.uid,
-      name: existingData.authorName ?? auth.user.name ?? auth.user.email,
-      designation: auth.user.reporterDesignation || "Shah Times Reporter",
-      bio: auth.user.reporterBio || REPORTER_BIO,
+    const previousReporterProfile = existingData.reporterProfile ?? {};
+    const reporterProfile = {
+      ...previousReporterProfile,
+      uid: previousReporterProfile.uid ?? existingData.authorUid ?? auth.user.uid,
+      name: article.reporterName,
+      designation: previousReporterProfile.designation ?? auth.user.reporterDesignation ?? "Shah Times Reporter",
+      bio: previousReporterProfile.bio ?? auth.user.reporterBio ?? REPORTER_BIO,
     };
 
     await newsRef.update({
       ...article,
+      reporterName: article.reporterName,
+      location: article.location,
       imageUrl,
       imagePath,
       seo: { ...article.seo, ogImage: imageUrl },

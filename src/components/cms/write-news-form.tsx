@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
   ImagePlus,
@@ -28,6 +29,13 @@ import {
   ListOrdered,
   Image as ImageIcon,
   ArrowLeft,
+  Link2,
+  Quote,
+  Columns2,
+  Video,
+  Heading2,
+  Heading3,
+  Palette,
 } from "lucide-react";
 
 type CmsUser = {
@@ -46,6 +54,16 @@ type Option = {
 
 type NewsAction = "draft" | "submit";
 
+type CustomCropRect = { x: number; y: number; width: number; height: number };
+type CustomCropInteraction = {
+  pointerId: number;
+  mode: "draw" | "move" | "resize";
+  handle: string;
+  startClientX: number;
+  startClientY: number;
+  startRect: CustomCropRect;
+};
+
 type ExistingNews = {
   id: string;
   title: string;
@@ -53,11 +71,14 @@ type ExistingNews = {
   category: string;
   categoryId: string;
   summary: string;
+  titleHtml?: string;
+  summaryHtml?: string;
   content: string;
   contentHtml?: string;
   tags: string[];
   tagIds: string[];
   imageUrl: string;
+  location?: string;
   seo?: {
     title?: string;
     metaDescription?: string;
@@ -88,6 +109,19 @@ function contentAsHtml(item?: ExistingNews | null) {
     .join("");
 }
 
+function richFieldAsHtml(html?: string, plainText = "") {
+  if (html?.trim()) return html;
+  return plainText ? `<p>${escapeEditorHtml(plainText)}</p>` : "";
+}
+
+function htmlToPlainText(html: string) {
+  const container = document.createElement("div");
+  container.innerHTML = html;
+  return (container.innerText || container.textContent || "")
+    .replace(/\u00a0/g, " ")
+    .trim();
+}
+
 const MAX_IMAGE_SIZE = 4 * 1024 * 1024;
 
 function makeSlug(value: string) {
@@ -111,13 +145,24 @@ export default function WriteNewsForm({
   onSaved?: () => void;
 }) {
   const [title, setTitle] = useState(existingNews?.title ?? "");
+  const [titleHtml, setTitleHtml] = useState(
+    richFieldAsHtml(existingNews?.titleHtml, existingNews?.title ?? "")
+  );
   const [slug, setSlug] = useState(existingNews?.slug ?? "");
   const [slugEdited, setSlugEdited] = useState(Boolean(existingNews));
   const [categoryId, setCategoryId] = useState(existingNews?.categoryId ?? "");
   const [categoryName, setCategoryName] = useState(existingNews?.category ?? "");
   const [summary, setSummary] = useState(existingNews?.summary ?? "");
+  const [summaryHtml, setSummaryHtml] = useState(
+    richFieldAsHtml(existingNews?.summaryHtml, existingNews?.summary ?? "")
+  );
   const [content, setContent] = useState(existingNews?.content ?? "");
   const [contentHtml, setContentHtml] = useState(contentAsHtml(existingNews));
+  const reporterOptions = ["Wasi Siddiqui", "Asif Khan", "Shah Times Reporter"];
+  const [selectedReporter, setSelectedReporter] = useState(
+    existingNews?.reporterProfile?.name ?? ""
+  );
+  const [location, setLocation] = useState(existingNews?.location ?? "");
   const [existingImageUrl, setExistingImageUrl] = useState(existingNews?.imageUrl ?? "");
 
   const [seoTitle, setSeoTitle] = useState(existingNews?.seo?.title ?? "");
@@ -135,6 +180,16 @@ export default function WriteNewsForm({
   const [imagePreview, setImagePreview] = useState("");
   const [cropOpen, setCropOpen] = useState(false);
   const [cropZoom, setCropZoom] = useState(1);
+  const [cropPan, setCropPan] = useState({ x: 0, y: 0 });
+  const [cropAspectRatio, setCropAspectRatio] = useState(16 / 9);
+  const [cropMode, setCropMode] = useState<"preset" | "custom">("preset");
+  const [customCropRect, setCustomCropRect] = useState<CustomCropRect>({
+    x: 0.1, y: 0.1, width: 0.8, height: 0.8,
+  });
+  const [cropSourceSize, setCropSourceSize] = useState<{ width: number; height: number } | null>(null);
+  const [cropTarget, setCropTarget] = useState<"featured" | "inline">("featured");
+  const [inlineImageForCrop, setInlineImageForCrop] = useState<File | null>(null);
+  const [inlineImageForCropPreview, setInlineImageForCropPreview] = useState("");
   const [croppedImage, setCroppedImage] = useState<File | null>(null);
   const [croppedImagePreview, setCroppedImagePreview] = useState("");
   const [cropLoading, setCropLoading] = useState(false);
@@ -146,14 +201,39 @@ export default function WriteNewsForm({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const inlineImageInputRef = useRef<HTMLInputElement>(null);
+  const titleEditorRef = useRef<HTMLDivElement>(null);
+  const summaryEditorRef = useRef<HTMLDivElement>(null);
   const contentEditorRef = useRef<HTMLDivElement>(null);
+  const cropDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    panX: number;
+    panY: number;
+  } | null>(null);
+  const customCropInteractionRef = useRef<CustomCropInteraction | null>(null);
 
   // contentEditable must remain DOM-managed while the user types. Replacing
   // innerHTML on every React render resets the selection and sends the caret
   // back to the beginning of the article.
   useEffect(() => {
-    const editor = contentEditorRef.current;
-    if (editor) editor.innerHTML = contentAsHtml(existingNews);
+    const titleEditor = titleEditorRef.current;
+    const summaryEditor = summaryEditorRef.current;
+    const contentEditor = contentEditorRef.current;
+
+    if (titleEditor) {
+      titleEditor.innerHTML = richFieldAsHtml(
+        existingNews?.titleHtml,
+        existingNews?.title ?? ""
+      );
+    }
+    if (summaryEditor) {
+      summaryEditor.innerHTML = richFieldAsHtml(
+        existingNews?.summaryHtml,
+        existingNews?.summary ?? ""
+      );
+    }
+    if (contentEditor) contentEditor.innerHTML = contentAsHtml(existingNews);
   }, [existingNews?.id]);
 
   useEffect(() => {
@@ -208,6 +288,11 @@ export default function WriteNewsForm({
     return () => URL.revokeObjectURL(croppedImagePreview);
   }, [croppedImagePreview]);
 
+  useEffect(() => {
+    if (!inlineImageForCropPreview) return;
+    return () => URL.revokeObjectURL(inlineImageForCropPreview);
+  }, [inlineImageForCropPreview]);
+
   function toggleTag(id: string) {
     setSelectedTags((current) =>
       current.includes(id)
@@ -236,14 +321,49 @@ export default function WriteNewsForm({
 
     setImage(file);
     setImagePreview(URL.createObjectURL(file));
+    setInlineImageForCrop(null);
+    setInlineImageForCropPreview("");
     setCroppedImage(null);
     setCroppedImagePreview("");
+    setCropTarget("featured");
+    setCropAspectRatio(16 / 9);
+    setCropMode("preset");
+    setCustomCropRect({ x: 0.1, y: 0.1, width: 0.8, height: 0.8 });
+    setCropSourceSize(null);
     setCropZoom(1);
+    setCropPan({ x: 0, y: 0 });
+    setCropOpen(true);
+  }
+
+  function chooseInlineImage(file?: File) {
+    setError("");
+    if (!file) return;
+
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+      setError("Please choose a JPG, PNG or WEBP inline image.");
+      return;
+    }
+    if (file.size > MAX_IMAGE_SIZE) {
+      setError("Inline image size must be 4 MB or less.");
+      return;
+    }
+
+    setInlineImageForCrop(file);
+    setInlineImageForCropPreview(URL.createObjectURL(file));
+    setCropTarget("inline");
+    setCropAspectRatio(16 / 9);
+    setCropMode("preset");
+    setCustomCropRect({ x: 0.1, y: 0.1, width: 0.8, height: 0.8 });
+    setCropSourceSize(null);
+    setCropZoom(1);
+    setCropPan({ x: 0, y: 0 });
     setCropOpen(true);
   }
 
   async function cropImage() {
-    if (!imagePreview || !image) return;
+    const activeFile = cropTarget === "inline" ? inlineImageForCrop : image;
+    const activePreview = cropTarget === "inline" ? inlineImageForCropPreview : imagePreview;
+    if (!activePreview || !activeFile) return;
 
     setCropLoading(true);
     setError("");
@@ -254,33 +374,58 @@ export default function WriteNewsForm({
       await new Promise<void>((resolve, reject) => {
         source.onload = () => resolve();
         source.onerror = () => reject(new Error("Unable to load image."));
-        source.src = imagePreview;
+        source.src = activePreview;
       });
 
-      const targetWidth = 1280;
-      const targetHeight = 720;
-      const targetRatio = 16 / 9;
-
-      const sourceRatio = source.width / source.height;
-
+      let cropX: number;
+      let cropY: number;
       let cropWidth: number;
       let cropHeight: number;
+      let targetWidth: number;
+      let targetHeight: number;
 
-      if (sourceRatio > targetRatio) {
-        cropHeight = source.height / cropZoom;
-        cropWidth = cropHeight * targetRatio;
+      if (cropMode === "custom") {
+        // Custom mode crops the exact freely positioned/resized selection.
+        const rect = customCropRect;
+        if (rect.width < 0.05 || rect.height < 0.05) {
+          throw new Error("Please select a larger crop area before applying the crop.");
+        }
+
+        cropX = rect.x * source.width;
+        cropY = rect.y * source.height;
+        cropWidth = rect.width * source.width;
+        cropHeight = rect.height * source.height;
+
+        // Preserve the custom selection's aspect ratio and cap output dimensions.
+        const outputScale = Math.min(1, 1600 / Math.max(cropWidth, cropHeight));
+        targetWidth = Math.max(1, Math.round(cropWidth * outputScale));
+        targetHeight = Math.max(1, Math.round(cropHeight * outputScale));
       } else {
-        cropWidth = source.width / cropZoom;
-        cropHeight = cropWidth / targetRatio;
-      }
+        // Existing preset crop behavior (16:9, 4:3 and 1:1) remains unchanged.
+        const targetRatio = cropTarget === "featured" ? 16 / 9 : cropAspectRatio;
+        targetWidth = targetRatio === 1 ? 1080 : 1280;
+        targetHeight = Math.round(targetWidth / targetRatio);
+        const sourceRatio = source.width / source.height;
 
-      const cropX = (source.width - cropWidth) / 2;
-      const cropY = (source.height - cropHeight) / 2;
+        let baseCropWidth: number;
+        let baseCropHeight: number;
+        if (sourceRatio > targetRatio) {
+          baseCropHeight = source.height;
+          baseCropWidth = source.height * targetRatio;
+        } else {
+          baseCropWidth = source.width;
+          baseCropHeight = source.width / targetRatio;
+        }
+
+        cropWidth = baseCropWidth / cropZoom;
+        cropHeight = baseCropHeight / cropZoom;
+        cropX = (source.width - cropWidth) * ((cropPan.x + 1) / 2);
+        cropY = (source.height - cropHeight) * ((cropPan.y + 1) / 2);
+      }
 
       const canvas = document.createElement("canvas");
       canvas.width = targetWidth;
       canvas.height = targetHeight;
-
       const context = canvas.getContext("2d");
 
       if (!context) {
@@ -302,18 +447,28 @@ export default function WriteNewsForm({
       const blob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob(resolve, "image/jpeg", 0.9)
       );
-
       if (!blob) throw new Error("Unable to crop the selected image.");
 
       const output = new File(
         [blob],
-        `${image.name.replace(/\.[^.]+$/, "")}-cropped.jpg`,
+        `${activeFile.name.replace(/\.[^.]+$/, "")}-cropped.jpg`,
         { type: "image/jpeg" }
       );
 
-      setCroppedImage(output);
-      setCroppedImagePreview(URL.createObjectURL(output));
+      if (output.size > MAX_IMAGE_SIZE) {
+        throw new Error("The cropped image is larger than 4 MB. Please reduce its dimensions or choose another image.");
+      }
+
+      if (cropTarget === "featured") {
+        setCroppedImage(output);
+        setCroppedImagePreview(URL.createObjectURL(output));
+      } else {
+        await uploadInlineImage(output);
+        setInlineImageForCrop(null);
+        setInlineImageForCropPreview("");
+      }
       setCropOpen(false);
+      setCropPan({ x: 0, y: 0 });
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Image cropping failed."
@@ -323,17 +478,228 @@ export default function WriteNewsForm({
     }
   }
 
+  function syncTitleContent() {
+    const editor = titleEditorRef.current;
+    if (!editor) return;
+    const html = editor.innerHTML;
+    const text = (editor.innerText || editor.textContent || "").replace(/\u00a0/g, " ").trim();
+    setTitleHtml(html);
+    setTitle(text);
+    if (!slugEdited) setSlug(makeSlug(text));
+  }
+
+  function syncSummaryContent() {
+    const editor = summaryEditorRef.current;
+    if (!editor) return;
+    setSummaryHtml(editor.innerHTML);
+    setSummary((editor.innerText || editor.textContent || "").replace(/\u00a0/g, " ").trim());
+  }
+
   function syncEditorContent() {
     const editor = contentEditorRef.current;
     if (!editor) return;
     setContentHtml(editor.innerHTML);
-    setContent(editor.innerText.replace(/\u00a0/g, " ").trim());
+    setContent((editor.innerText || editor.textContent || "").replace(/\u00a0/g, " ").trim());
   }
 
-  function runEditorCommand(command: string) {
+  type RichEditorTarget = "title" | "summary" | "content";
+
+  function runRichCommand(target: RichEditorTarget, command: string, value?: string) {
+    const editor = target === "title"
+      ? titleEditorRef.current
+      : target === "summary"
+        ? summaryEditorRef.current
+        : contentEditorRef.current;
+    editor?.focus();
+    document.execCommand(command, false, value);
+    if (target === "title") syncTitleContent();
+    else if (target === "summary") syncSummaryContent();
+    else syncEditorContent();
+  }
+
+  function runEditorCommand(command: string, value?: string) {
+    runRichCommand("content", command, value);
+  }
+
+  function addHyperlink() {
+    const rawUrl = window.prompt("Enter the link URL (https://...):");
+    if (!rawUrl) return;
+    let url: URL;
+    try {
+      url = new URL(rawUrl.trim());
+    } catch {
+      setError("Please enter a valid link URL.");
+      return;
+    }
+    if (!["https:", "http:"].includes(url.protocol)) {
+      setError("Only HTTP and HTTPS links are allowed.");
+      return;
+    }
+    setError("");
+    runEditorCommand("createLink", url.toString());
+  }
+
+  function addYoutubeVideo() {
+    const rawUrl = window.prompt("Paste a YouTube video or Shorts link:");
+    if (!rawUrl) return;
+    try {
+      const url = new URL(rawUrl.trim());
+      let videoId = "";
+      if (url.hostname === "youtu.be") videoId = url.pathname.split("/").filter(Boolean)[0] ?? "";
+      else if (["youtube.com", "www.youtube.com", "m.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"].includes(url.hostname)) {
+        videoId = url.searchParams.get("v") ?? url.pathname.match(/\/(?:shorts|embed|live)\/([^/?]+)/)?.[1] ?? "";
+      }
+      if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+        throw new Error("Please enter a valid YouTube video or Shorts URL.");
+      }
+      const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+      contentEditorRef.current?.focus();
+      document.execCommand(
+        "insertHTML",
+        false,
+        `<p><a href="${watchUrl}" target="_blank" rel="noopener noreferrer">▶ Watch YouTube video</a></p><p><br></p>`
+      );
+      syncEditorContent();
+      setError("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to add this YouTube link.");
+    }
+  }
+
+  function insertTwoColumns() {
     contentEditorRef.current?.focus();
-    document.execCommand(command, false);
+    document.execCommand(
+      "insertHTML",
+      false,
+      `<table class="news-content-columns"><tbody><tr><td><p>Write the first column here...</p></td><td><p>Write the second column here...</p></td></tr></tbody></table><p><br></p>`
+    );
     syncEditorContent();
+  }
+
+  function startCropDrag(event: ReactPointerEvent<HTMLDivElement>) {
+    if (cropLoading) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    cropDragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      panX: cropPan.x,
+      panY: cropPan.y,
+    };
+  }
+
+  function moveCropDrag(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = cropDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const nextX = drag.panX - (event.clientX - drag.startX) / Math.max(rect.width / 2, 1);
+    const nextY = drag.panY - (event.clientY - drag.startY) / Math.max(rect.height / 2, 1);
+    setCropPan({
+      x: Math.max(-1, Math.min(1, nextX)),
+      y: Math.max(-1, Math.min(1, nextY)),
+    });
+  }
+
+  function endCropDrag(event: ReactPointerEvent<HTMLDivElement>) {
+    if (cropDragRef.current?.pointerId !== event.pointerId) return;
+    cropDragRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  }
+
+  function startCustomCropInteraction(event: ReactPointerEvent<HTMLDivElement>) {
+    if (cropLoading) return;
+    event.preventDefault();
+
+    const bounds = event.currentTarget.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+
+    const clamp = (value: number) => Math.max(0, Math.min(1, value));
+    const pointX = clamp((event.clientX - bounds.left) / bounds.width);
+    const pointY = clamp((event.clientY - bounds.top) / bounds.height);
+    const target = event.target as HTMLElement;
+    const handle = target.dataset.cropHandle ?? "";
+    const insideSelection = Boolean(target.closest("[data-crop-selection='true']"));
+    const mode: CustomCropInteraction["mode"] = handle
+      ? "resize"
+      : insideSelection
+        ? "move"
+        : "draw";
+
+    const startRect = mode === "draw"
+      ? { x: pointX, y: pointY, width: 0, height: 0 }
+      : { ...customCropRect };
+
+    if (mode === "draw") {
+      setCustomCropRect(startRect);
+    }
+
+    event.currentTarget.setPointerCapture(event.pointerId);
+    customCropInteractionRef.current = {
+      pointerId: event.pointerId,
+      mode,
+      handle,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      startRect,
+    };
+  }
+
+  function moveCustomCropInteraction(event: ReactPointerEvent<HTMLDivElement>) {
+    const interaction = customCropInteractionRef.current;
+    if (!interaction || interaction.pointerId !== event.pointerId) return;
+
+    const bounds = event.currentTarget.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+
+    const dx = (event.clientX - interaction.startClientX) / bounds.width;
+    const dy = (event.clientY - interaction.startClientY) / bounds.height;
+    const start = interaction.startRect;
+    const clamp = (value: number, min = 0, max = 1) => Math.max(min, Math.min(max, value));
+    const minSize = 0.05;
+
+    if (interaction.mode === "draw") {
+      const currentX = clamp(start.x + dx);
+      const currentY = clamp(start.y + dy);
+      setCustomCropRect({
+        x: Math.min(start.x, currentX),
+        y: Math.min(start.y, currentY),
+        width: Math.abs(currentX - start.x),
+        height: Math.abs(currentY - start.y),
+      });
+      return;
+    }
+
+    if (interaction.mode === "move") {
+      setCustomCropRect({
+        ...start,
+        x: clamp(start.x + dx, 0, 1 - start.width),
+        y: clamp(start.y + dy, 0, 1 - start.height),
+      });
+      return;
+    }
+
+    let left = start.x;
+    let top = start.y;
+    let right = start.x + start.width;
+    let bottom = start.y + start.height;
+
+    if (interaction.handle.includes("w")) left = clamp(start.x + dx, 0, right - minSize);
+    if (interaction.handle.includes("e")) right = clamp(start.x + start.width + dx, left + minSize, 1);
+    if (interaction.handle.includes("n")) top = clamp(start.y + dy, 0, bottom - minSize);
+    if (interaction.handle.includes("s")) bottom = clamp(start.y + start.height + dy, top + minSize, 1);
+
+    setCustomCropRect({ x: left, y: top, width: right - left, height: bottom - top });
+  }
+
+  function endCustomCropInteraction(event: ReactPointerEvent<HTMLDivElement>) {
+    if (customCropInteractionRef.current?.pointerId !== event.pointerId) return;
+    customCropInteractionRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
   }
 
   async function uploadInlineImage(file?: File) {
@@ -369,15 +735,23 @@ export default function WriteNewsForm({
 
   function resetForm() {
     setTitle("");
+    setTitleHtml("");
     setSlug("");
     setSlugEdited(false);
     setCategoryId("");
     setCategoryName("");
     setSummary("");
+    setSummaryHtml("");
     setContent("");
     setContentHtml("");
+    setSelectedReporter("");
+    setLocation("");
     setImagePreview("");
+    setInlineImageForCrop(null);
+    setInlineImageForCropPreview("");
     setCroppedImagePreview("");
+    if (titleEditorRef.current) titleEditorRef.current.innerHTML = "";
+    if (summaryEditorRef.current) summaryEditorRef.current.innerHTML = "";
     if (contentEditorRef.current) contentEditorRef.current.innerHTML = "";
     setExistingImageUrl("");
     setSelectedTags([]);
@@ -387,6 +761,13 @@ export default function WriteNewsForm({
     setCroppedImagePreview("");
     setCropOpen(false);
     setCropZoom(1);
+    setCropPan({ x: 0, y: 0 });
+    setCropTarget("featured");
+    setCropAspectRatio(16 / 9);
+    setCropMode("preset");
+    setCustomCropRect({ x: 0.1, y: 0.1, width: 0.8, height: 0.8 });
+    setCropSourceSize(null);
+    customCropInteractionRef.current = null;
     setCropLoading(false);
     setSeoTitle("");
     setMetaDescription("");
@@ -408,13 +789,28 @@ export default function WriteNewsForm({
     setMessage("");
     setError("");
 
+    const titleEditor = titleEditorRef.current;
+    const summaryEditor = summaryEditorRef.current;
     const editor = contentEditorRef.current;
+    const currentTitleHtml = titleEditor?.innerHTML ?? titleHtml;
+    const currentTitle = titleEditor
+      ? htmlToPlainText(currentTitleHtml)
+      : title.trim();
+    const currentSummaryHtml = summaryEditor?.innerHTML ?? summaryHtml;
+    const currentSummary = summaryEditor
+      ? htmlToPlainText(currentSummaryHtml)
+      : summary.trim();
     const currentContentHtml = editor?.innerHTML ?? contentHtml;
     const currentContent = editor
-      ? editor.innerText.replace(/\u00a0/g, " ").trim()
+      ? htmlToPlainText(currentContentHtml)
       : content.trim();
 
-    if (!title.trim() || !categoryId || !summary.trim() || !currentContent) {
+    if (!selectedReporter) {
+      setError("Please select a reporter.");
+      return;
+    }
+
+    if (!currentTitle || !categoryId || !currentSummary || !currentContent) {
       setError("Please complete the headline, category, summary and article content.");
       return;
     }
@@ -429,6 +825,11 @@ export default function WriteNewsForm({
       return;
     }
 
+    if (currentTitle.length > 180 || currentSummary.length > 500 || currentContent.length > 50000) {
+      setError("Headline, short description or article content exceeds its character limit.");
+      return;
+    }
+
     if (metaDescription.length > 300) {
       setError("Meta description must be 300 characters or less.");
       return;
@@ -439,11 +840,15 @@ export default function WriteNewsForm({
     try {
       const formData = new FormData();
 
-      formData.append("title", title.trim());
+      formData.append("title", currentTitle);
+      formData.append("titleHtml", currentTitleHtml);
       formData.append("slug", slug.trim());
       formData.append("categoryId", categoryId);
       formData.append("category", categoryName);
-      formData.append("summary", summary.trim());
+      formData.append("reporterName", selectedReporter);
+      formData.append("location", location.trim());
+      formData.append("summary", currentSummary);
+      formData.append("summaryHtml", currentSummaryHtml);
       formData.append("content", currentContent);
       formData.append("contentHtml", currentContentHtml);
       formData.append("tags", JSON.stringify(selectedTags));
@@ -512,7 +917,7 @@ export default function WriteNewsForm({
 
         <div className="news-editor-author">
           <span>Reporter byline preview</span>
-          <strong>{existingNews?.reporterProfile?.name || user.name || user.email}</strong>
+          <strong>{selectedReporter || user.name || user.email}</strong>
           <small>{existingNews?.reporterProfile?.designation || user.reporterDesignation || "Shah Times Reporter"}</small>
           <small>{existingNews?.reporterProfile?.bio || user.reporterBio || "शाह टाइम्स के वरिष्ठ संवाददाता। स्थानीय, राजनीतिक, अपराध, शिक्षा एवं सामाजिक विषयों पर नियमित रिपोर्टिंग।"}</small>
         </div>
@@ -545,21 +950,32 @@ export default function WriteNewsForm({
               <h2>Article Details</h2>
             </div>
 
-            <label className="news-field">
+            <div className="news-field">
               <span>News Headline <b>*</b></span>
-              <input
-                value={title}
-                onChange={(event) => {
-                  const nextTitle = event.target.value;
-                  setTitle(nextTitle);
-                  if (!slugEdited) setSlug(makeSlug(nextTitle));
-                }}
-                placeholder="Enter the Hindi news headline"
-                maxLength={180}
-                required
+              <div className="news-rich-toolbar" aria-label="Headline formatting">
+                <button type="button" title="Bold" aria-label="Bold headline" onMouseDown={(event) => event.preventDefault()} onClick={() => runRichCommand("title", "bold")}><Bold size={16} /></button>
+                <button type="button" title="Italic" aria-label="Italic headline" onMouseDown={(event) => event.preventDefault()} onClick={() => runRichCommand("title", "italic")}><Italic size={16} /></button>
+                <span className="news-rich-toolbar-divider" />
+                <Palette size={15} aria-hidden="true" />
+                {[["#7f1d1d", "Dark red"], ["#b45309", "Gold"], ["#1d4ed8", "Blue"], ["#15803d", "Green"], ["#334155", "Slate"]].map(([color, label]) => (
+                  <button key={color} type="button" title={`Text colour: ${label}`} aria-label={`Text colour ${label}`} className="news-color-swatch" style={{ backgroundColor: color }} onMouseDown={(event) => event.preventDefault()} onClick={() => runRichCommand("title", "foreColor", color)} />
+                ))}
+              </div>
+              <div
+                ref={titleEditorRef}
+                contentEditable
+                suppressContentEditableWarning
+                role="textbox"
+                aria-label="News headline"
+                aria-multiline="false"
+                onInput={syncTitleContent}
+                onKeyDown={(event) => { if (event.key === "Enter") event.preventDefault(); }}
+                data-placeholder="Enter the Hindi news headline"
+                className="news-rich-editor news-rich-field news-headline-editor"
+                style={{ minHeight: 48, maxHeight: 110, overflowY: "auto", padding: "12px 13px", border: "1px solid #e8ddd3", borderRadius: 8, background: "#fff", lineHeight: 1.5 }}
               />
-              <small>{title.length}/180 characters</small>
-            </label>
+              <small>{title.length}/180 characters · Select text to apply formatting and colour.</small>
+            </div>
 
             <label className="news-field">
               <span>Article URL Slug <b>*</b></span>
@@ -576,31 +992,58 @@ export default function WriteNewsForm({
               <small>Generated from the headline. You can edit it.</small>
             </label>
 
-            <label className="news-field">
+            <div className="news-field">
               <span>Short Description <b>*</b></span>
-              <textarea
-                value={summary}
-                onChange={(event) => setSummary(event.target.value)}
-                placeholder="Write a short description for the news card..."
-                rows={3}
-                maxLength={500}
-                required
+              <div className="news-rich-toolbar" aria-label="Short description formatting">
+                <button type="button" title="Bold" aria-label="Bold short description" onMouseDown={(event) => event.preventDefault()} onClick={() => runRichCommand("summary", "bold")}><Bold size={16} /></button>
+                <button type="button" title="Italic" aria-label="Italic short description" onMouseDown={(event) => event.preventDefault()} onClick={() => runRichCommand("summary", "italic")}><Italic size={16} /></button>
+                <button type="button" title="Underline" aria-label="Underline short description" onMouseDown={(event) => event.preventDefault()} onClick={() => runRichCommand("summary", "underline")}><Underline size={16} /></button>
+                <span className="news-rich-toolbar-divider" />
+                <Palette size={15} aria-hidden="true" />
+                {[["#7f1d1d", "Dark red"], ["#b45309", "Gold"], ["#1d4ed8", "Blue"], ["#15803d", "Green"], ["#334155", "Slate"]].map(([color, label]) => (
+                  <button key={color} type="button" title={`Text colour: ${label}`} aria-label={`Text colour ${label}`} className="news-color-swatch" style={{ backgroundColor: color }} onMouseDown={(event) => event.preventDefault()} onClick={() => runRichCommand("summary", "foreColor", color)} />
+                ))}
+              </div>
+              <div
+                ref={summaryEditorRef}
+                contentEditable
+                suppressContentEditableWarning
+                role="textbox"
+                aria-label="Short news description"
+                aria-multiline="true"
+                onInput={syncSummaryContent}
+                data-placeholder="Write a short description for the news card..."
+                className="news-rich-editor news-rich-field news-summary-editor"
+                style={{ minHeight: 88, maxHeight: 220, overflowY: "auto", padding: "12px 13px", border: "1px solid #e8ddd3", borderRadius: 8, background: "#fff", lineHeight: 1.7 }}
               />
-              <small>{summary.length}/500 characters</small>
-            </label>
+              <small>{summary.length}/500 characters · Select text to apply formatting and colour.</small>
+            </div>
 
             <div className="news-field">
               <span>Full News Content <b>*</b></span>
               <div className="overflow-hidden rounded-xl border border-slate-300 bg-white focus-within:border-amber-600 focus-within:ring-2 focus-within:ring-amber-100">
-                <div className="flex flex-wrap items-center gap-1 border-b border-slate-200 bg-slate-50 p-2">
-                  <button type="button" title="Bold" aria-label="Bold" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("bold")} className="rounded-lg p-2 text-slate-700 hover:bg-amber-100"><Bold size={17} /></button>
-                  <button type="button" title="Italic" aria-label="Italic" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("italic")} className="rounded-lg p-2 text-slate-700 hover:bg-amber-100"><Italic size={17} /></button>
-                  <button type="button" title="Underline" aria-label="Underline" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("underline")} className="rounded-lg p-2 text-slate-700 hover:bg-amber-100"><Underline size={17} /></button>
-                  <span className="mx-1 h-6 w-px bg-slate-200" />
-                  <button type="button" title="Bulleted list" aria-label="Bulleted list" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("insertUnorderedList")} className="rounded-lg p-2 text-slate-700 hover:bg-amber-100"><List size={17} /></button>
-                  <button type="button" title="Numbered list" aria-label="Numbered list" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("insertOrderedList")} className="rounded-lg p-2 text-slate-700 hover:bg-amber-100"><ListOrdered size={17} /></button>
-                  <button type="button" title="Add image inside article" aria-label="Add image inside article" onMouseDown={(event) => event.preventDefault()} onClick={() => inlineImageInputRef.current?.click()} className="inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-100"><ImageIcon size={17} /> Insert image</button>
-                  <input ref={inlineImageInputRef} type="file" accept="image/jpeg,image/png,image/webp" className="hidden" onChange={(event) => void uploadInlineImage(event.target.files?.[0])} />
+                <div className="news-rich-toolbar news-rich-toolbar-full" aria-label="Full article formatting">
+                  <button type="button" title="Bold" aria-label="Bold" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("bold")}><Bold size={17} /></button>
+                  <button type="button" title="Italic" aria-label="Italic" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("italic")}><Italic size={17} /></button>
+                  <button type="button" title="Underline" aria-label="Underline" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("underline")}><Underline size={17} /></button>
+                  <span className="news-rich-toolbar-divider" />
+                  <button type="button" title="Heading 2" aria-label="Heading 2" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("formatBlock", "<h2>")}><Heading2 size={17} /></button>
+                  <button type="button" title="Heading 3" aria-label="Heading 3" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("formatBlock", "<h3>")}><Heading3 size={17} /></button>
+                  <button type="button" title="Block quote" aria-label="Block quote" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("formatBlock", "<blockquote>")}><Quote size={17} /></button>
+                  <span className="news-rich-toolbar-divider" />
+                  <button type="button" title="Bulleted list" aria-label="Bulleted list" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("insertUnorderedList")}><List size={17} /></button>
+                  <button type="button" title="Numbered list" aria-label="Numbered list" onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("insertOrderedList")}><ListOrdered size={17} /></button>
+                  <span className="news-rich-toolbar-divider" />
+                  <Palette size={15} aria-hidden="true" />
+                  {[["#7f1d1d", "Dark red"], ["#b45309", "Gold"], ["#1d4ed8", "Blue"], ["#15803d", "Green"], ["#334155", "Slate"]].map(([color, label]) => (
+                    <button key={color} type="button" title={`Text colour: ${label}`} aria-label={`Text colour ${label}`} className="news-color-swatch" style={{ backgroundColor: color }} onMouseDown={(event) => event.preventDefault()} onClick={() => runEditorCommand("foreColor", color)} />
+                  ))}
+                  <span className="news-rich-toolbar-divider" />
+                  <button type="button" title="Insert hyperlink" aria-label="Insert hyperlink" onMouseDown={(event) => event.preventDefault()} onClick={addHyperlink}><Link2 size={17} /></button>
+                  <button type="button" title="Insert YouTube video link" aria-label="Insert YouTube video link" onMouseDown={(event) => event.preventDefault()} onClick={addYoutubeVideo}><Video size={18} /></button>
+                  <button type="button" title="Insert two columns" aria-label="Insert two columns" onMouseDown={(event) => event.preventDefault()} onClick={insertTwoColumns}><Columns2 size={17} /></button>
+                  <button type="button" title="Add image inside article" aria-label="Add image inside article" onMouseDown={(event) => event.preventDefault()} onClick={() => inlineImageInputRef.current?.click()}><ImageIcon size={17} /> <span>Insert image</span></button>
+                  <input ref={inlineImageInputRef} type="file" accept="image/jpeg,image/png,image/webp" className="hidden" onChange={(event) => chooseInlineImage(event.target.files?.[0])} />
                 </div>
                 <div
                   ref={contentEditorRef}
@@ -611,7 +1054,7 @@ export default function WriteNewsForm({
                   className="news-rich-editor min-h-[320px] max-h-[720px] overflow-y-auto px-4 py-4 text-sm leading-8 text-slate-800 outline-none"
                 />
               </div>
-              <small>{content.length}/50000 characters · Select text first, then choose Bold or Underline. Use Insert image to upload a photo inside the article.</small>
+              <small>{content.length}/50000 characters · Select text before formatting. Add quotes, headings, colours, links, YouTube videos, images or a two-column section.</small>
             </div>
           </div>
 
@@ -757,6 +1200,33 @@ export default function WriteNewsForm({
             </div>
 
             <label className="news-field">
+              <span>Reporter <b>*</b></span>
+              <select
+                value={selectedReporter}
+                onChange={(event) => setSelectedReporter(event.target.value)}
+                required
+              >
+                <option value="">Select reporter</option>
+                {reporterOptions.map((reporter) => (
+                  <option key={reporter} value={reporter}>
+                    {reporter}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="news-field">
+              <span>Location</span>
+              <input
+                type="text"
+                value={location}
+                onChange={(event) => setLocation(event.target.value)}
+                placeholder="Enter news location"
+                maxLength={150}
+              />
+            </label>
+
+            <label className="news-field">
               <span>Category <b>*</b></span>
               <select
                 value={categoryId}
@@ -877,57 +1347,167 @@ export default function WriteNewsForm({
         </aside>
       </form>
 
-      {cropOpen && imagePreview && (
+      {cropOpen && (cropTarget === "featured" ? imagePreview : inlineImageForCropPreview) && (
         <div className="news-crop-overlay">
           <div className="news-crop-modal">
             <div className="news-crop-heading">
               <div>
-                <strong>Crop Featured Image</strong>
-                <span>Final image ratio: 16:9</span>
+                <strong>{cropTarget === "featured" ? "Crop Featured Image" : "Crop Article Image"}</strong>
+                <span>{cropMode === "custom" ? "Draw, move or resize the crop selection freely." : "Choose a preset crop ratio or switch to Custom."}</span>
               </div>
               <button
                 type="button"
-                onClick={() => setCropOpen(false)}
+                onClick={() => { cropDragRef.current = null; customCropInteractionRef.current = null; setCropOpen(false); }}
                 aria-label="Close cropper"
               >
                 <X size={20} />
               </button>
             </div>
 
-            <div className="news-crop-stage">
-              <div className="news-crop-frame">
-                <img
-                  src={imagePreview}
-                  alt="Image crop preview"
-                  style={{
-                    width: "100%",
-                    height: "100%",
-                    objectFit: "cover",
-                    objectPosition: "center",
-                    transform: `scale(${cropZoom})`,
+            <div className="news-crop-ratios" aria-label="Crop aspect ratio">
+              {(cropTarget === "featured"
+                ? [{ label: "16:9", ratio: 16 / 9 }]
+                : [{ label: "16:9", ratio: 16 / 9 }, { label: "4:3", ratio: 4 / 3 }, { label: "1:1", ratio: 1 }]
+              ).map((option) => (
+                <button
+                  key={option.label}
+                  type="button"
+                  className={cropMode === "preset" && cropAspectRatio === option.ratio ? "active" : ""}
+                  onClick={() => {
+                    setCropMode("preset");
+                    setCropAspectRatio(option.ratio);
+                    setCropPan({ x: 0, y: 0 });
+                    setCropZoom(1);
                   }}
-                />
-              </div>
+                >
+                  {option.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                className={cropMode === "custom" ? "active" : ""}
+                onClick={() => {
+                  setCropMode("custom");
+                  setCustomCropRect({ x: 0.1, y: 0.1, width: 0.8, height: 0.8 });
+                  setCropZoom(1);
+                  setCropPan({ x: 0, y: 0 });
+                }}
+              >
+                Custom
+              </button>
             </div>
 
-            <label className="news-crop-zoom">
-              <ZoomIn size={17} />
-              <span>Zoom</span>
-              <input
-                type="range"
-                min="1"
-                max="3"
-                step="0.05"
-                value={cropZoom}
-                onChange={(event) => setCropZoom(Number(event.target.value))}
-              />
-              <strong>{cropZoom.toFixed(2)}x</strong>
-            </label>
+            <div className="news-crop-stage">
+              {cropMode === "preset" ? (
+                <>
+                  <div
+                    className="news-crop-frame news-crop-frame-draggable"
+                    style={{ aspectRatio: String(cropTarget === "featured" ? 16 / 9 : cropAspectRatio), touchAction: "none", cursor: cropLoading ? "wait" : "grab" }}
+                    onPointerDown={startCropDrag}
+                    onPointerMove={moveCropDrag}
+                    onPointerUp={endCropDrag}
+                    onPointerCancel={endCropDrag}
+                  >
+                    <img
+                      src={cropTarget === "featured" ? imagePreview : inlineImageForCropPreview}
+                      alt="Image crop preview"
+                      draggable={false}
+                      style={{
+                        width: "100%",
+                        height: "100%",
+                        objectFit: "cover",
+                        objectPosition: `${(0.5 + cropPan.x / 2) * 100}% ${(0.5 + cropPan.y / 2) * 100}%`,
+                        transform: `scale(${cropZoom})`,
+                        userSelect: "none",
+                        pointerEvents: "none",
+                      }}
+                    />
+                    <span className="news-crop-drag-hint">Drag to reposition</span>
+                  </div>
+                  <label className="news-crop-zoom">
+                    <ZoomIn size={17} />
+                    <span>Zoom</span>
+                    <input
+                      type="range"
+                      min="1"
+                      max="3"
+                      step="0.05"
+                      value={cropZoom}
+                      onChange={(event) => setCropZoom(Number(event.target.value))}
+                    />
+                    <strong>{cropZoom.toFixed(2)}x</strong>
+                  </label>
+                  <p className="news-crop-hint">Drag the photo inside the frame to position it. The existing preset crop and zoom controls are unchanged.</p>
+                </>
+              ) : (
+                <div
+                  className="news-crop-custom-image"
+                  style={{
+                    position: "relative",
+                    width: `min(100%, ${Math.min(640, 360 * ((cropSourceSize?.width ?? 16) / (cropSourceSize?.height ?? 9)))}px)`,
+                    aspectRatio: cropSourceSize ? `${cropSourceSize.width} / ${cropSourceSize.height}` : "16 / 9",
+                    maxHeight: 360,
+                    margin: "0 auto",
+                    overflow: "hidden",
+                    background: "#211d1c",
+                    border: "1px solid #e4c98e",
+                    touchAction: "none",
+                    cursor: cropLoading ? "wait" : "crosshair",
+                    userSelect: "none",
+                  }}
+                  onPointerDown={startCustomCropInteraction}
+                  onPointerMove={moveCustomCropInteraction}
+                  onPointerUp={endCustomCropInteraction}
+                  onPointerCancel={endCustomCropInteraction}
+                >
+                  <img
+                    src={cropTarget === "featured" ? imagePreview : inlineImageForCropPreview}
+                    alt="Custom crop source"
+                    draggable={false}
+                    onLoad={(event) => setCropSourceSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
+                    style={{ display: "block", width: "100%", height: "100%", objectFit: "fill", pointerEvents: "none" }}
+                  />
+                  <div
+                    data-crop-selection="true"
+                    style={{
+                      position: "absolute",
+                      left: `${customCropRect.x * 100}%`,
+                      top: `${customCropRect.y * 100}%`,
+                      width: `${customCropRect.width * 100}%`,
+                      height: `${customCropRect.height * 100}%`,
+                      boxSizing: "border-box",
+                      border: "2px solid #fff",
+                      boxShadow: "0 0 0 9999px rgba(0,0,0,.48)",
+                      cursor: "move",
+                      touchAction: "none",
+                    }}
+                  >
+                    <span style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", color: "#fff", fontSize: 11, fontWeight: 700, textShadow: "0 1px 3px #000" }}>Move selection</span>
+                    {([
+                      ["nw", { left: -7, top: -7, cursor: "nwse-resize" }],
+                      ["n", { left: "50%", top: -7, cursor: "ns-resize", transform: "translateX(-50%)" }],
+                      ["ne", { right: -7, top: -7, cursor: "nesw-resize" }],
+                      ["e", { right: -7, top: "50%", cursor: "ew-resize", transform: "translateY(-50%)" }],
+                      ["se", { right: -7, bottom: -7, cursor: "nwse-resize" }],
+                      ["s", { left: "50%", bottom: -7, cursor: "ns-resize", transform: "translateX(-50%)" }],
+                      ["sw", { left: -7, bottom: -7, cursor: "nesw-resize" }],
+                      ["w", { left: -7, top: "50%", cursor: "ew-resize", transform: "translateY(-50%)" }],
+                    ] as const).map(([handle, position]) => (
+                      <span
+                        key={handle}
+                        data-crop-handle={handle}
+                        title={`Resize crop ${handle}`}
+                        style={{ position: "absolute", width: 14, height: 14, borderRadius: 3, background: "#fff", border: "1px solid #71151f", zIndex: 2, ...position }}
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
 
-            <p className="news-crop-hint">
-              The crop is centered. Adjust zoom to frame the subject inside the
-              16:9 area.
-            </p>
+            {cropMode === "custom" && (
+              <p className="news-crop-hint">Drag outside the selection to draw a new crop. Drag inside to move it. Use the eight white handles to resize it, then choose Apply Crop.</p>
+            )}
 
             <div className="news-crop-actions">
               <button

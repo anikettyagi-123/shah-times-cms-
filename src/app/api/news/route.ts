@@ -1,19 +1,29 @@
-
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "crypto";
 import { FieldValue } from "firebase-admin/firestore";
 import { getCmsUser } from "@/lib/firebase/session";
 import { adminDb, adminStorage } from "@/lib/firebase/admin";
-import { richHtmlToText, sanitizeNewsHtml } from "@/lib/news-rich-content";
+import {
+  plainTextToNewsHtml,
+  richHtmlToText,
+  sanitizeNewsHtml,
+} from "@/lib/news-rich-content";
 
 export const runtime = "nodejs";
 
 const MAX_IMAGE_SIZE = 4 * 1024 * 1024;
-const ALLOWED_IMAGE_TYPES = [
+const ALLOWED_IMAGE_TYPES = new Set([
   "image/jpeg",
   "image/png",
   "image/webp",
-];
+]);
+const REPORTER_NAMES = new Set([
+  "Wasi Siddiqui",
+  "Asif Khan",
+  "Shah Times Reporter",
+]);
+const REPORTER_BIO =
+  "शाह टाइम्स के वरिष्ठ संवाददाता। स्थानीय, राजनीतिक, अपराध, शिक्षा एवं सामाजिक विषयों पर नियमित रिपोर्टिंग।";
 
 function makeSlug(value: string) {
   return value
@@ -46,7 +56,9 @@ async function getTagsWithDefaults() {
   const collection = adminDb.collection("tags");
   const snapshot = await collection.get();
   const existing = new Set(
-    snapshot.docs.map((doc) => String(doc.data().name ?? "").trim().toLocaleLowerCase())
+    snapshot.docs.map((doc) =>
+      String(doc.data().name ?? "").trim().toLocaleLowerCase()
+    )
   );
   const existingIds = new Set(snapshot.docs.map((doc) => doc.id));
   const batch = adminDb.batch();
@@ -54,9 +66,13 @@ async function getTagsWithDefaults() {
 
   for (const name of IMPORTANT_DEFAULT_TAGS) {
     if (existing.has(name.toLocaleLowerCase())) continue;
+
     let id = `default-${Buffer.from(name).toString("base64url")}`;
-    if (existingIds.has(id)) id = `${id}-${randomUUID().slice(0, 8)}`;
+    if (existingIds.has(id)) {
+      id = `${id}-${randomUUID().slice(0, 8)}`;
+    }
     existingIds.add(id);
+
     batch.set(collection.doc(id), {
       name,
       active: true,
@@ -135,14 +151,50 @@ export async function POST(request: NextRequest) {
 
     const formData = await request.formData();
 
-    const title = String(formData.get("title") ?? "").trim();
+    // Keep a plain-text representation for search, previews and older clients,
+    // while also storing sanitized HTML so the public site can render formatting.
+    const submittedTitle = String(formData.get("title") ?? "").trim();
+    const rawTitleHtml = String(formData.get("titleHtml") ?? "");
+    const sanitizedTitleHtml = rawTitleHtml
+      ? sanitizeNewsHtml(rawTitleHtml)
+      : "";
+    const title = (
+      sanitizedTitleHtml
+        ? richHtmlToText(sanitizedTitleHtml)
+        : submittedTitle
+    ).trim();
+    const titleHtml = sanitizedTitleHtml || plainTextToNewsHtml(title);
+
     const slug = makeSlug(String(formData.get("slug") ?? ""));
     const categoryId = String(formData.get("categoryId") ?? "").trim();
-    const summary = String(formData.get("summary") ?? "").trim();
+
+    const submittedSummary = String(formData.get("summary") ?? "").trim();
+    const rawSummaryHtml = String(formData.get("summaryHtml") ?? "");
+    const sanitizedSummaryHtml = rawSummaryHtml
+      ? sanitizeNewsHtml(rawSummaryHtml)
+      : "";
+    const summary = (
+      sanitizedSummaryHtml
+        ? richHtmlToText(sanitizedSummaryHtml)
+        : submittedSummary
+    ).trim();
+    const summaryHtml = sanitizedSummaryHtml || plainTextToNewsHtml(summary);
+
+    const reporterName = String(formData.get("reporterName") ?? "").trim();
+    const location = String(formData.get("location") ?? "").trim();
+
     const submittedContent = String(formData.get("content") ?? "").trim();
     const rawContentHtml = String(formData.get("contentHtml") ?? "");
-    const contentHtml = rawContentHtml ? sanitizeNewsHtml(rawContentHtml) : "";
-    const content = contentHtml ? richHtmlToText(contentHtml) : submittedContent;
+    const sanitizedContentHtml = rawContentHtml
+      ? sanitizeNewsHtml(rawContentHtml)
+      : "";
+    const content = (
+      sanitizedContentHtml
+        ? richHtmlToText(sanitizedContentHtml)
+        : submittedContent
+    ).trim();
+    const contentHtml =
+      sanitizedContentHtml || plainTextToNewsHtml(content);
 
     const seoTitle = String(formData.get("seoTitle") ?? "").trim();
     const metaDescription = String(
@@ -159,15 +211,39 @@ export async function POST(request: NextRequest) {
     const action = String(formData.get("action") ?? "draft");
     const image = formData.get("image");
 
-    if (!title || !slug || !categoryId || !summary || !content) {
+    if (!title || !slug || !categoryId || !summary || !content || !reporterName) {
       return NextResponse.json(
-        { error: "Please complete all required article fields." },
+        {
+          error:
+            "Please complete the headline, reporter, category, summary and article content.",
+        },
         { status: 400 }
       );
     }
 
-    if (title.length > 180 || slug.length > 120 ||
-        summary.length > 500 || content.length > 50000 || contentHtml.length > 120000) {
+    if (!REPORTER_NAMES.has(reporterName)) {
+      return NextResponse.json(
+        { error: "Please select a valid reporter." },
+        { status: 400 }
+      );
+    }
+
+    if (location.length > 160) {
+      return NextResponse.json(
+        { error: "Location must be 160 characters or fewer." },
+        { status: 400 }
+      );
+    }
+
+    if (
+      title.length > 180 ||
+      titleHtml.length > 12000 ||
+      slug.length > 120 ||
+      summary.length > 500 ||
+      summaryHtml.length > 30000 ||
+      content.length > 50000 ||
+      contentHtml.length > 120000
+    ) {
       return NextResponse.json(
         { error: "One or more article fields exceed the allowed length." },
         { status: 400 }
@@ -201,7 +277,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (!ALLOWED_IMAGE_TYPES.includes(image.type)) {
+    if (!ALLOWED_IMAGE_TYPES.has(image.type)) {
       return NextResponse.json(
         { error: "Featured image must be JPG, PNG or WEBP." },
         { status: 400 }
@@ -220,7 +296,10 @@ export async function POST(request: NextRequest) {
     try {
       const rawTags = JSON.parse(String(formData.get("tags") ?? "[]"));
 
-      if (!Array.isArray(rawTags) || !rawTags.every((tag) => typeof tag === "string")) {
+      if (
+        !Array.isArray(rawTags) ||
+        !rawTags.every((tag) => typeof tag === "string")
+      ) {
         throw new Error("Invalid tags");
       }
 
@@ -237,14 +316,15 @@ export async function POST(request: NextRequest) {
 
     if (!categorySnapshot.exists || !isActive(categorySnapshot.data()!)) {
       return NextResponse.json(
-        { error: "The selected category is unavailable. Please refresh and select another." },
+        {
+          error:
+            "The selected category is unavailable. Please refresh and select another.",
+        },
         { status: 400 }
       );
     }
 
-    const categoryName = String(
-      categorySnapshot.data()?.name ?? ""
-    ).trim();
+    const categoryName = String(categorySnapshot.data()?.name ?? "").trim();
 
     if (!categoryName) {
       return NextResponse.json(
@@ -254,9 +334,7 @@ export async function POST(request: NextRequest) {
     }
 
     const tagDocs = await Promise.all(
-      selectedTagIds.map((id) =>
-        adminDb.collection("tags").doc(id).get()
-      )
+      selectedTagIds.map((id) => adminDb.collection("tags").doc(id).get())
     );
 
     const selectedTags = tagDocs
@@ -269,7 +347,10 @@ export async function POST(request: NextRequest) {
 
     if (selectedTags.length !== selectedTagIds.length) {
       return NextResponse.json(
-        { error: "One or more selected tags are no longer available. Refresh and try again." },
+        {
+          error:
+            "One or more selected tags are no longer available. Refresh and try again.",
+        },
         { status: 400 }
       );
     }
@@ -282,7 +363,10 @@ export async function POST(request: NextRequest) {
 
     if (!duplicateSlug.empty) {
       return NextResponse.json(
-        { error: "This article URL already exists. Please use a different slug." },
+        {
+          error:
+            "This article URL already exists. Please use a different slug.",
+        },
         { status: 409 }
       );
     }
@@ -312,37 +396,44 @@ export async function POST(request: NextRequest) {
     });
 
     const bucketName = adminStorage.bucket().name;
-
     const imageUrl =
       `https://firebasestorage.googleapis.com/v0/b/${bucketName}/o/` +
       `${encodeURIComponent(filePath)}?alt=media&token=${downloadToken}`;
 
     const status =
       action === "submit"
-        ? user.role === "admin" ? "published" : "pending_verification"
+        ? user.role === "admin"
+          ? "published"
+          : "pending_verification"
         : "draft";
 
     const newsRef = adminDb.collection("news").doc();
+    const reporterProfile = {
+      uid: user.uid,
+      name: reporterName,
+      designation: "Shah Times Reporter",
+      bio: REPORTER_BIO,
+    };
 
     await newsRef.set({
       id: newsRef.id,
       title,
+      titleHtml,
       slug,
       category: categoryName,
       categoryId,
       tags: selectedTags.map((tag) => tag.name),
       tagIds: selectedTags.map((tag) => tag.id),
       summary,
+      summaryHtml,
       content,
       contentHtml,
-      reporterProfile: {
-        uid: user.uid,
-        name: user.name || user.email || "Shah Times Reporter",
-        designation: user.reporterDesignation || "Shah Times Reporter",
-        bio: user.reporterBio || "शाह टाइम्स के वरिष्ठ संवाददाता। स्थानीय, राजनीतिक, अपराध, शिक्षा एवं सामाजिक विषयों पर नियमित रिपोर्टिंग।",
-      },
+      reporterName,
+      reporterProfile,
+      location,
       imageUrl,
       imagePath: filePath,
+      viewCount: 0,
 
       seo: {
         title: seoTitle || title,
@@ -354,6 +445,8 @@ export async function POST(request: NextRequest) {
       },
 
       status,
+      isPublished: status === "published",
+      published: status === "published",
       authorUid: user.uid,
       authorName: user.name || user.email,
       authorEmail: user.email,
