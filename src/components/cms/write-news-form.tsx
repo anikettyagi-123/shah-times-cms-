@@ -124,6 +124,109 @@ function htmlToPlainText(html: string) {
 
 const MAX_IMAGE_SIZE = 4 * 1024 * 1024;
 
+const NEWS_FORM_DRAFT_DB = "shah-times-cms-local";
+const NEWS_FORM_DRAFT_STORE = "write-news-drafts";
+
+function openNewsDraftDatabase(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+      reject(new Error("Browser storage is unavailable."));
+      return;
+    }
+
+    const request = indexedDB.open(NEWS_FORM_DRAFT_DB, 1);
+    request.onupgradeneeded = () => {
+      const database = request.result;
+      if (!database.objectStoreNames.contains(NEWS_FORM_DRAFT_STORE)) {
+        database.createObjectStore(NEWS_FORM_DRAFT_STORE);
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("Unable to open local draft storage."));
+  });
+}
+
+async function saveNewsFormDraft(key: string, value: unknown): Promise<void> {
+  const database = await openNewsDraftDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(NEWS_FORM_DRAFT_STORE, "readwrite");
+      transaction.objectStore(NEWS_FORM_DRAFT_STORE).put(value, key);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error ?? new Error("Unable to save the temporary news form."));
+      transaction.onabort = () => reject(transaction.error ?? new Error("Temporary news form save was interrupted."));
+    });
+  } finally {
+    database.close();
+  }
+}
+
+async function readNewsFormDraft<T>(key: string): Promise<T | undefined> {
+  const database = await openNewsDraftDatabase();
+  try {
+    return await new Promise<T | undefined>((resolve, reject) => {
+      const transaction = database.transaction(NEWS_FORM_DRAFT_STORE, "readonly");
+      const request = transaction.objectStore(NEWS_FORM_DRAFT_STORE).get(key);
+      request.onsuccess = () => resolve(request.result as T | undefined);
+      request.onerror = () => reject(request.error ?? new Error("Unable to restore the temporary news form."));
+    });
+  } finally {
+    database.close();
+  }
+}
+
+async function deleteNewsFormDraft(key: string): Promise<void> {
+  try {
+    const database = await openNewsDraftDatabase();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const transaction = database.transaction(NEWS_FORM_DRAFT_STORE, "readwrite");
+        transaction.objectStore(NEWS_FORM_DRAFT_STORE).delete(key);
+        transaction.oncomplete = () => resolve();
+        transaction.onerror = () => reject(transaction.error ?? new Error("Unable to clear the temporary news form."));
+      });
+    } finally {
+      database.close();
+    }
+  } catch (error) {
+    console.error("Unable to clear the local news form draft:", error);
+  }
+}
+
+type PersistedNewsFormDraft = {
+  title: string;
+  titleHtml: string;
+  slug: string;
+  slugEdited: boolean;
+  categoryId: string;
+  categoryName: string;
+  summary: string;
+  summaryHtml: string;
+  content: string;
+  contentHtml: string;
+  selectedReporter: string;
+  location: string;
+  existingImageUrl: string;
+  seoTitle: string;
+  metaDescription: string;
+  focusKeyword: string;
+  ogTitle: string;
+  ogDescription: string;
+  selectedTags: string[];
+  tagSearch: string;
+  image: File | null;
+  croppedImage: File | null;
+  inlineImageForCrop: File | null;
+  cropOpen: boolean;
+  cropZoom: number;
+  cropPan: { x: number; y: number };
+  cropAspectRatio: number;
+  cropMode: "preset" | "custom";
+  customCropRect: CustomCropRect;
+  cropSourceSize: { width: number; height: number } | null;
+  cropTarget: "featured" | "inline";
+};
+
 function makeSlug(value: string) {
   return value
     .trim()
@@ -212,6 +315,120 @@ export default function WriteNewsForm({
     panY: number;
   } | null>(null);
   const customCropInteractionRef = useRef<CustomCropInteraction | null>(null);
+  const draftStorageKey = `write-news-form:${user.uid}`;
+  const draftHydratedRef = useRef(Boolean(existingNews?.id));
+  const skipNextDraftSaveRef = useRef(false);
+  const draftSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Restore an unfinished new-article form from this browser. File objects are
+  // stored in IndexedDB so both the original and cropped images survive reloads.
+  useEffect(() => {
+    let active = true;
+
+    async function restoreDraft() {
+      if (existingNews?.id) {
+        draftHydratedRef.current = true;
+        return;
+      }
+
+      try {
+        const draft = await readNewsFormDraft<PersistedNewsFormDraft>(draftStorageKey);
+        if (!active) return;
+
+        if (draft) {
+          setTitle(draft.title ?? "");
+          setTitleHtml(draft.titleHtml ?? "");
+          setSlug(draft.slug ?? "");
+          setSlugEdited(Boolean(draft.slugEdited));
+          setCategoryId(draft.categoryId ?? "");
+          setCategoryName(draft.categoryName ?? "");
+          setSummary(draft.summary ?? "");
+          setSummaryHtml(draft.summaryHtml ?? "");
+          setContent(draft.content ?? "");
+          setContentHtml(draft.contentHtml ?? "");
+          setSelectedReporter(draft.selectedReporter ?? "");
+          setLocation(draft.location ?? "");
+          setExistingImageUrl(draft.existingImageUrl ?? "");
+          setSeoTitle(draft.seoTitle ?? "");
+          setMetaDescription(draft.metaDescription ?? "");
+          setFocusKeyword(draft.focusKeyword ?? "");
+          setOgTitle(draft.ogTitle ?? "");
+          setOgDescription(draft.ogDescription ?? "");
+          setSelectedTags(draft.selectedTags ?? []);
+          setTagSearch(draft.tagSearch ?? "");
+          setImage(draft.image ?? null);
+          setCroppedImage(draft.croppedImage ?? null);
+          setInlineImageForCrop(draft.inlineImageForCrop ?? null);
+          setImagePreview(draft.image ? URL.createObjectURL(draft.image) : "");
+          setCroppedImagePreview(draft.croppedImage ? URL.createObjectURL(draft.croppedImage) : "");
+          setInlineImageForCropPreview(draft.inlineImageForCrop ? URL.createObjectURL(draft.inlineImageForCrop) : "");
+          setCropOpen(Boolean(draft.cropOpen));
+          setCropZoom(draft.cropZoom ?? 1);
+          setCropPan(draft.cropPan ?? { x: 0, y: 0 });
+          setCropAspectRatio(draft.cropAspectRatio ?? 16 / 9);
+          setCropMode(draft.cropMode ?? "preset");
+          setCustomCropRect(draft.customCropRect ?? { x: 0.1, y: 0.1, width: 0.8, height: 0.8 });
+          setCropSourceSize(draft.cropSourceSize ?? null);
+          setCropTarget(draft.cropTarget ?? "featured");
+
+          // Rehydrate the DOM-managed rich text editors without changing their HTML.
+          requestAnimationFrame(() => {
+            if (!active) return;
+            if (titleEditorRef.current) titleEditorRef.current.innerHTML = draft.titleHtml ?? "";
+            if (summaryEditorRef.current) summaryEditorRef.current.innerHTML = draft.summaryHtml ?? "";
+            if (contentEditorRef.current) contentEditorRef.current.innerHTML = draft.contentHtml ?? "";
+          });
+        }
+      } catch (error) {
+        console.error("Unable to restore the unfinished news form:", error);
+      } finally {
+        if (active) draftHydratedRef.current = true;
+      }
+    }
+
+    void restoreDraft();
+    return () => {
+      active = false;
+    };
+  }, [draftStorageKey, existingNews?.id]);
+
+  // Autosave locally only; this does not create or update any Firestore record.
+  useEffect(() => {
+    if (existingNews?.id || !draftHydratedRef.current) return;
+    if (skipNextDraftSaveRef.current) {
+      skipNextDraftSaveRef.current = false;
+      return;
+    }
+
+    if (draftSaveTimerRef.current) clearTimeout(draftSaveTimerRef.current);
+    draftSaveTimerRef.current = setTimeout(() => {
+      const snapshot: PersistedNewsFormDraft = {
+        title, titleHtml, slug, slugEdited, categoryId, categoryName,
+        summary, summaryHtml, content, contentHtml, selectedReporter, location,
+        existingImageUrl, seoTitle, metaDescription, focusKeyword, ogTitle,
+        ogDescription, selectedTags, tagSearch, image, croppedImage,
+        inlineImageForCrop, cropOpen, cropZoom, cropPan, cropAspectRatio,
+        cropMode, customCropRect, cropSourceSize, cropTarget,
+      };
+      void saveNewsFormDraft(draftStorageKey, snapshot).catch((error) => {
+        console.error("Unable to autosave the unfinished news form:", error);
+      });
+    }, 300);
+
+    return () => {
+      if (draftSaveTimerRef.current) {
+        clearTimeout(draftSaveTimerRef.current);
+        draftSaveTimerRef.current = null;
+      }
+    };
+  }, [
+    draftStorageKey, existingNews?.id, title, titleHtml, slug, slugEdited,
+    categoryId, categoryName, summary, summaryHtml, content, contentHtml,
+    selectedReporter, location, existingImageUrl, seoTitle, metaDescription,
+    focusKeyword, ogTitle, ogDescription, selectedTags, tagSearch, image,
+    croppedImage, inlineImageForCrop, cropOpen, cropZoom, cropPan,
+    cropAspectRatio, cropMode, customCropRect, cropSourceSize, cropTarget,
+  ]);
 
   // contentEditable must remain DOM-managed while the user types. Replacing
   // innerHTML on every React render resets the selection and sends the caret
@@ -734,6 +951,8 @@ export default function WriteNewsForm({
   }
 
   function resetForm() {
+    skipNextDraftSaveRef.current = true;
+    void deleteNewsFormDraft(draftStorageKey);
     setTitle("");
     setTitleHtml("");
     setSlug("");

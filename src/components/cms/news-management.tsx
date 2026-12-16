@@ -276,21 +276,71 @@ export default function NewsManagement({
                       <label htmlFor={`view-count-${item.id}`} className="mb-1 flex items-center gap-1.5 text-xs font-semibold text-slate-600">
                         <Eye size={14} /> Website view count
                       </label>
-                      <input
-                        id={`view-count-${item.id}`}
-                        type="number"
-                        inputMode="numeric"
-                        min={0}
-                        max={2_147_483_647}
-                        step={1}
-                        value={viewCountValue}
-                        onChange={(event) => setViewCountDrafts((current) => ({
-                          ...current,
-                          [item.id]: event.target.value,
-                        }))}
-                        disabled={busy || savingViews}
-                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-100 disabled:bg-slate-100"
-                      />
+                      <div className="flex w-full items-stretch gap-1">
+                        <input
+                          id={`view-count-${item.id}`}
+                          type="text"
+                          inputMode="numeric"
+                          pattern="[0-9]*"
+                          autoComplete="off"
+                          spellCheck={false}
+                          maxLength={10}
+                          value={viewCountValue}
+                          onChange={(event) => {
+                            // Keep this as a text input so keyboard entry, selection,
+                            // copy and paste work consistently across browsers.
+                            const digitsOnly = event.target.value.replace(/[^0-9]/g, "");
+                            setViewCountDrafts((current) => ({
+                              ...current,
+                              [item.id]: digitsOnly,
+                            }));
+                          }}
+                          onKeyDown={(event) => {
+                            // Arrow keys provide the same step controls as a number spinner.
+                            if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+                            event.preventDefault();
+                            const currentValue = Number(viewCountDrafts[item.id] ?? item.viewCount ?? 0);
+                            const nextValue = event.key === "ArrowUp"
+                              ? Math.min(2_147_483_647, currentValue + 1)
+                              : Math.max(0, currentValue - 1);
+                            setViewCountDrafts((current) => ({
+                              ...current,
+                              [item.id]: String(nextValue),
+                            }));
+                          }}
+                          disabled={busy || savingViews}
+                          aria-label={`Website view count for ${item.title}`}
+                          className="min-w-0 flex-1 select-text rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 outline-none focus:border-amber-500 focus:ring-2 focus:ring-amber-100 disabled:bg-slate-100"
+                        />
+                        <div className="flex shrink-0 flex-col gap-1">
+                          <button
+                            type="button"
+                            aria-label={`Increase view count for ${item.title}`}
+                            title="Increase by 1"
+                            disabled={busy || savingViews || Number(viewCountValue || 0) >= 2_147_483_647}
+                            onClick={() => setViewCountDrafts((current) => ({
+                              ...current,
+                              [item.id]: String(Math.min(2_147_483_647, Number(current[item.id] ?? item.viewCount ?? 0) + 1)),
+                            }))}
+                            className="flex min-h-5 min-w-8 items-center justify-center rounded-md border border-slate-300 bg-white px-2 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            +
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Decrease view count for ${item.title}`}
+                            title="Decrease by 1"
+                            disabled={busy || savingViews || Number(viewCountValue || 0) <= 0}
+                            onClick={() => setViewCountDrafts((current) => ({
+                              ...current,
+                              [item.id]: String(Math.max(0, Number(current[item.id] ?? item.viewCount ?? 0) - 1)),
+                            }))}
+                            className="flex min-h-5 min-w-8 items-center justify-center rounded-md border border-slate-300 bg-white px-2 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            −
+                          </button>
+                        </div>
+                      </div>
                     </div>
                     <button
                       type="button"
