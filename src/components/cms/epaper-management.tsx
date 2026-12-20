@@ -140,40 +140,50 @@ export default function EpaperManagement({
   const [error, setError] = useState("");
 
   const [previousEpapers, setPreviousEpapers] = useState<ExistingEpaper[]>([]);
-  const [listLoading, setListLoading] = useState(true);
+  const [listLoading, setListLoading] = useState(false);
+  const [showPreviousEpapers, setShowPreviousEpapers] = useState(false);
+  const [previousEpaperCursor, setPreviousEpaperCursor] = useState<string | null>(null);
+  const [previousEpapersHasMore, setPreviousEpapersHasMore] = useState(false);
+  const [loadingMoreEpapers, setLoadingMoreEpapers] = useState(false);
   const [editingEpaperId, setEditingEpaperId] = useState("");
   const [editingEpaperTitle, setEditingEpaperTitle] = useState("");
   const [epaperActionId, setEpaperActionId] = useState("");
 
-  const loadPreviousEpapers = useCallback(async () => {
-    setListLoading(true);
+  const loadPreviousEpapers = useCallback(async (options: { append?: boolean } = {}) => {
+    const append = options.append === true;
+    if (append && !previousEpaperCursor) return;
+    if (append) setLoadingMoreEpapers(true);
+    else setListLoading(true);
 
     try {
-      const response = await fetch("/api/cms/epapers", {
+      const params = new URLSearchParams();
+      if (append && previousEpaperCursor) params.set("cursor", previousEpaperCursor);
+      const response = await fetch(`/api/cms/epapers${params.size ? `?${params.toString()}` : ""}`, {
         cache: "no-store",
       });
-
       const result = await response.json();
-
-      if (!response.ok) {
-        throw new Error(result.error || "Unable to load previous e-papers.");
-      }
-
-      setPreviousEpapers(result.epapers ?? []);
+      if (!response.ok) throw new Error(result.error || "Unable to load previous e-papers.");
+      const next = Array.isArray(result.epapers) ? result.epapers as ExistingEpaper[] : [];
+      setPreviousEpapers((current) => append ? [...current, ...next.filter((item) => !current.some((existing) => existing.id === item.id))] : next);
+      setPreviousEpaperCursor(typeof result.nextCursor === "string" ? result.nextCursor : null);
+      setPreviousEpapersHasMore(result.hasMore === true);
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Unable to load previous e-papers."
-      );
+      setError(err instanceof Error ? err.message : "Unable to load previous e-papers.");
     } finally {
       setListLoading(false);
+      setLoadingMoreEpapers(false);
     }
-  }, []);
+  }, [previousEpaperCursor]);
 
-  useEffect(() => {
-    void loadPreviousEpapers();
-  }, [loadPreviousEpapers]);
+  async function togglePreviousEpapers() {
+    if (showPreviousEpapers) {
+      setShowPreviousEpapers(false);
+      return;
+    }
+    setShowPreviousEpapers(true);
+    if (previousEpapers.length === 0) await loadPreviousEpapers();
+  }
+
 
   useEffect(() => {
     pdfjs.GlobalWorkerOptions.workerSrc = new URL(
@@ -213,7 +223,7 @@ export default function EpaperManagement({
       fileInputRef.current.value = "";
     }
 
-    void loadPreviousEpapers();
+    if (showPreviousEpapers) void loadPreviousEpapers();
   }
 
   function chooseFile(selected: File | undefined) {
@@ -266,7 +276,7 @@ export default function EpaperManagement({
       setEditingEpaperTitle("");
       setMessage(result.message || "E-paper title updated.");
 
-      await loadPreviousEpapers();
+      if (showPreviousEpapers) await loadPreviousEpapers();
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Unable to update e-paper title."
@@ -308,7 +318,7 @@ export default function EpaperManagement({
       }
 
       setMessage(result.message || "E-paper deleted.");
-      await loadPreviousEpapers();
+      if (showPreviousEpapers) await loadPreviousEpapers();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to delete e-paper.");
     } finally {
@@ -341,21 +351,16 @@ export default function EpaperManagement({
         throw new Error("The original PDF URL is missing.");
       }
 
-      // Use the authenticated same-origin PDF proxy to avoid Firebase Storage CORS errors.
-      const pdfResponse = await fetch(
-        `/api/cms/epapers/pdf?epaperId=${encodeURIComponent(paper.id)}`,
-        { cache: "no-store" }
-      );
-
-      if (!pdfResponse.ok) {
-        const proxyResult = await pdfResponse.json().catch(() => ({}));
-        throw new Error(
-          proxyResult.error || "Unable to download the original PDF."
-        );
-      }
-
-      const pdfBytes = new Uint8Array(await pdfResponse.arrayBuffer());
-      const document = await pdfjs.getDocument({ data: pdfBytes }).promise;
+      // Use the authenticated same-origin PDF proxy with HTTP byte ranges.
+      // PDF.js fetches the chunks needed for the current page instead of
+      // buffering the complete original PDF through the VPS.
+      const pdfProxyUrl = `/api/cms/epapers/pdf?epaperId=${encodeURIComponent(paper.id)}`;
+      const document = await pdfjs.getDocument({
+        url: pdfProxyUrl,
+        disableRange: false,
+        disableStream: true,
+        disableAutoFetch: true,
+      }).promise;
 
       const loadedPages: Record<number, Rect[]> = {};
       const saved: number[] = [];
@@ -501,7 +506,7 @@ export default function EpaperManagement({
 
       setEpaperId(epaper.id);
       setTitle(title.trim());
-      await loadPreviousEpapers();
+      if (showPreviousEpapers) await loadPreviousEpapers();
 
       if (selectedMode === "clipping") {
         await openUploadedPdfForClipping();
@@ -1051,16 +1056,28 @@ export default function EpaperManagement({
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={() => void loadPreviousEpapers()}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-            >
-              Refresh
-            </button>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => void togglePreviousEpapers()}
+                className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                {showPreviousEpapers ? "Hide saved e-papers" : "View saved e-papers"}
+              </button>
+              {showPreviousEpapers && (
+                <button
+                  type="button"
+                  onClick={() => void loadPreviousEpapers()}
+                  disabled={listLoading}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                >
+                  Refresh
+                </button>
+              )}
+            </div>
           </div>
 
-          {listLoading ? (
+          {showPreviousEpapers && (listLoading ? (
             <p className="mt-5 flex items-center gap-2 text-sm text-slate-500">
               <Loader2 size={16} className="animate-spin" />
               Loading previous e-papers...
@@ -1178,6 +1195,18 @@ export default function EpaperManagement({
                   </div>
                 </div>
               ))}
+            </div>
+          ))}
+          {showPreviousEpapers && previousEpapersHasMore && (
+            <div className="mt-4 flex justify-center">
+              <button
+                type="button"
+                onClick={() => void loadPreviousEpapers({ append: true })}
+                disabled={loadingMoreEpapers}
+                className="rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-700 disabled:opacity-60"
+              >
+                {loadingMoreEpapers ? "Loading..." : "Load 10 more"}
+              </button>
             </div>
           )}
         </div>

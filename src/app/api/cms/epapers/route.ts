@@ -1,8 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { FieldValue } from "firebase-admin/firestore";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
+import { unstable_cache } from "next/cache";
 import type { DocumentReference } from "firebase-admin/firestore";
 import { getCmsUser } from "@/lib/firebase/session";
 import { adminDb, adminStorage } from "@/lib/firebase/admin";
+import { applyCmsCursor, CMS_PAGE_SIZE, cmsCreatedAtCursor, cmsOrderByCreatedAt, decodeCmsCursor } from "@/lib/cms-pagination";
+import { CMS_CACHE_TAGS, invalidateCmsCache, revalidateWebsiteContent } from "@/lib/cms-cache";
 
 export const runtime = "nodejs";
 
@@ -19,13 +22,17 @@ async function authenticatedUser() {
   return { user, response: null };
 }
 
-export async function GET() {
-  try {
-    const auth = await authenticatedUser();
-    if (!auth.user) return auth.response;
-
-    const snapshot = await adminDb.collection("epapers").limit(300).get();
-    const epapers = snapshot.docs.map((doc) => {
+async function fetchEpaperPage(cursorValue: string) {
+  let query = cmsOrderByCreatedAt(adminDb.collection("epapers")
+    .where("status", "==", "published")
+    .select("title", "pdfUrl", "storagePath", "status", "mode", "originalFileName", "createdAt", "createdBy"));
+  query = applyCmsCursor(query, decodeCmsCursor(cursorValue || null));
+  const snapshot = await query.limit(CMS_PAGE_SIZE).get();
+  const hasMore = snapshot.size === CMS_PAGE_SIZE;
+  const pageDocs = snapshot.docs;
+  const items = pageDocs
+    .filter((doc) => Boolean(doc.get("pdfUrl")))
+    .map((doc) => {
       const data = doc.data();
       const createdAt = data.createdAt?.toDate?.();
       return {
@@ -33,15 +40,33 @@ export async function GET() {
         title: String(data.title ?? "Untitled E-Paper"),
         pdfUrl: String(data.pdfUrl ?? ""),
         storagePath: String(data.storagePath ?? ""),
-        status: String(data.status ?? "unknown"),
+        status: String(data.status ?? "published"),
         mode: String(data.mode ?? "upload"),
         originalFileName: String(data.originalFileName ?? ""),
         createdAt: createdAt ? createdAt.toISOString() : null,
       };
-    }).filter((item) => item.status === "published" && item.pdfUrl)
-      .sort((a, b) => (b.createdAt ? Date.parse(b.createdAt) : 0) - (a.createdAt ? Date.parse(a.createdAt) : 0));
+    });
+  const lastDoc = pageDocs[pageDocs.length - 1];
+  return {
+    epapers: items,
+    nextCursor: hasMore && lastDoc ? cmsCreatedAtCursor(lastDoc) : null,
+    hasMore: Boolean(hasMore && lastDoc),
+  };
+}
 
-    return NextResponse.json({ epapers });
+const getCachedEpaperPage = unstable_cache(
+  async (cursor: string) => fetchEpaperPage(cursor),
+  ["shah-times-cms-epaper-page-v1"],
+  { revalidate: 45, tags: [CMS_CACHE_TAGS.epapers] },
+);
+
+export async function GET(request: NextRequest) {
+  try {
+    const auth = await authenticatedUser();
+    if (!auth.user) return auth.response;
+    const cursor = request.nextUrl.searchParams.get("cursor") ?? "";
+    const result = await getCachedEpaperPage(cursor);
+    return NextResponse.json(result, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     console.error("E-paper list error:", error);
     return NextResponse.json({ error: "Unable to load previous e-papers." }, { status: 500 });
@@ -125,12 +150,17 @@ export async function PUT(request: NextRequest) {
     }
 
     const epaperRef = adminDb.collection("epapers").doc(epaperId);
-    const snapshot = await epaperRef.get();
-    if (!snapshot.exists) {
+    const snapshot = await adminDb.collection("epapers")
+      .where(FieldPath.documentId(), "==", epaperId)
+      .select("createdBy", "storagePath", "status", "title", "mode")
+      .limit(1)
+      .get();
+    const existingSnapshot = snapshot.docs[0];
+    if (!existingSnapshot) {
       return NextResponse.json({ error: "E-paper upload session not found." }, { status: 404 });
     }
 
-    const existing = snapshot.data()!;
+    const existing = existingSnapshot.data();
     if (
       existing.createdBy !== auth.user.uid &&
       auth.user.role !== "admin" &&
@@ -155,10 +185,14 @@ export async function PUT(request: NextRequest) {
     await epaperRef.update({
       pdfUrl,
       status: "published",
+      publishedAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     });
+    invalidateCmsCache(CMS_CACHE_TAGS.epapers);
+    const websiteRevalidated = await revalidateWebsiteContent("epaper");
 
     return NextResponse.json({
+      websiteRevalidated,
       success: true,
       epaper: { id: epaperId, title: existing.title, pdfUrl, mode: existing.mode },
     });
@@ -184,11 +218,17 @@ export async function PATCH(request: NextRequest) {
     }
 
     const ref = adminDb.collection("epapers").doc(id);
-    const snapshot = await ref.get();
-    if (!snapshot.exists) return NextResponse.json({ error: "E-paper not found." }, { status: 404 });
+    const snapshot = await adminDb.collection("epapers")
+      .where(FieldPath.documentId(), "==", id)
+      .select("title")
+      .limit(1)
+      .get();
+    if (snapshot.empty) return NextResponse.json({ error: "E-paper not found." }, { status: 404 });
 
     await ref.update({ title, updatedAt: FieldValue.serverTimestamp(), updatedBy: auth.user.uid });
-    return NextResponse.json({ success: true, message: "E-paper title updated." });
+    invalidateCmsCache(CMS_CACHE_TAGS.epapers);
+    const websiteRevalidated = await revalidateWebsiteContent("epaper");
+    return NextResponse.json({ success: true, websiteRevalidated, message: "E-paper title updated." });
   } catch (error) {
     console.error("E-paper rename error:", error);
     return NextResponse.json({ error: "Unable to update e-paper title." }, { status: 500 });
@@ -207,10 +247,13 @@ export async function DELETE(request: NextRequest) {
     }
 
     const epaperRef = adminDb.collection("epapers").doc(id);
-    const snapshot = await epaperRef.get();
-    if (!snapshot.exists) return NextResponse.json({ error: "E-paper not found." }, { status: 404 });
-
-    const record = snapshot.data() ?? {};
+    const snapshot = await adminDb.collection("epapers")
+      .where(FieldPath.documentId(), "==", id)
+      .select("createdBy", "status")
+      .limit(1)
+      .get();
+    const record = snapshot.docs[0]?.data();
+    if (!record) return NextResponse.json({ error: "E-paper not found." }, { status: 404 });
     const elevated = auth.user.role === "admin" || auth.user.role === "verifier";
     const ownerCleanup = record.createdBy === auth.user.uid && record.status === "uploading";
     if (!elevated && !ownerCleanup) {
@@ -219,10 +262,10 @@ export async function DELETE(request: NextRequest) {
 
     // Explicitly remove page and clipping metadata; Firestore does not cascade
     // delete subcollections when the parent e-paper is removed.
-    const pages = await epaperRef.collection("pages").get();
+    const pages = await epaperRef.collection("pages").select("pageNumber").get();
     const refsToDelete: DocumentReference[] = [];
     for (const page of pages.docs) {
-      const clippings = await page.ref.collection("clippings").get();
+      const clippings = await page.ref.collection("clippings").select("storagePath").get();
       refsToDelete.push(...clippings.docs.map((doc) => doc.ref), page.ref);
     }
     while (refsToDelete.length) {
@@ -240,7 +283,9 @@ export async function DELETE(request: NextRequest) {
       console.warn("E-paper Storage cleanup failed:", error);
     }
 
-    return NextResponse.json({ success: true, message: "E-paper and its pages/clippings deleted from Firebase." });
+    invalidateCmsCache(CMS_CACHE_TAGS.epapers);
+    const websiteRevalidated = await revalidateWebsiteContent("epaper");
+    return NextResponse.json({ success: true, websiteRevalidated, message: "E-paper and its pages/clippings deleted from Firebase." });
   } catch (error) {
     console.error("E-paper deletion error:", error);
     return NextResponse.json({ error: "Unable to delete e-paper." }, { status: 500 });

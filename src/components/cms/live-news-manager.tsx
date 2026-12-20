@@ -12,19 +12,31 @@ export default function LiveNewsManager() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
 
-  async function load() {
-    setLoading(true);
+  async function load(options: { append?: boolean } = {}) {
+    const append = options.append === true;
+    if (append && !nextCursor) return;
+    if (append) setLoadingMore(true);
+    else setLoading(true);
     setError("");
     try {
-      const response = await fetch("/api/cms/live-news", { cache: "no-store" });
+      const params = new URLSearchParams();
+      if (append && nextCursor) params.set("cursor", nextCursor);
+      const response = await fetch(`/api/cms/live-news${params.size ? `?${params.toString()}` : ""}`, { cache: "no-store" });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Unable to load live news.");
-      setItems(Array.isArray(result.items) ? result.items : []);
+      const next = Array.isArray(result.items) ? result.items as LiveItem[] : [];
+      setItems((current) => append ? [...current, ...next.filter((item) => !current.some((existing) => existing.id === item.id))] : next);
+      setNextCursor(typeof result.nextCursor === "string" ? result.nextCursor : null);
+      setHasMore(result.hasMore === true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to load live news.");
     } finally {
       setLoading(false);
+      setLoadingMore(false);
     }
   }
 
@@ -150,6 +162,14 @@ export default function LiveNewsManager() {
                 </div>
               </article>
             ))}
+          </div>
+        )}
+        {!loading && hasMore && (
+          <div className="flex justify-center pt-4">
+            <button type="button" onClick={() => void load({ append: true })} disabled={loadingMore} className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-700 disabled:opacity-60">
+              {loadingMore && <Loader2 className="animate-spin" size={16} />}
+              {loadingMore ? "Loading..." : "Load 10 more"}
+            </button>
           </div>
         )}
       </div>

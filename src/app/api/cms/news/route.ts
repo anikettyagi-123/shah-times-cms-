@@ -1,9 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "crypto";
-import { FieldValue } from "firebase-admin/firestore";
+import { FieldPath, FieldValue, Filter } from "firebase-admin/firestore";
+import { unstable_cache } from "next/cache";
 import { getCmsUser } from "@/lib/firebase/session";
 import { adminDb, adminStorage } from "@/lib/firebase/admin";
 import { richHtmlToText, sanitizeNewsHtml } from "@/lib/news-rich-content";
+import { applyCmsCursor, CMS_PAGE_SIZE, cmsCreatedAtCursor, cmsOrderByCreatedAt, decodeCmsCursor } from "@/lib/cms-pagination";
+import { CMS_CACHE_TAGS, invalidateCmsCache, revalidateWebsiteContent } from "@/lib/cms-cache";
+import { deletePublicNewsIndex, isPubliclyPublished, syncPublicNewsIndex } from "@/lib/public-news-index";
 
 export const runtime = "nodejs";
 
@@ -36,13 +40,23 @@ async function currentUser() {
 }
 
 async function readTags(tagIds: string[]) {
-  const docs = await Promise.all(tagIds.map((id) => adminDb.collection("tags").doc(id).get()));
-  const tags = docs.filter((doc) => doc.exists && isActive(doc.data())).map((doc) => ({
-    id: doc.id,
-    name: String(doc.data()?.name ?? "").trim(),
-  })).filter((tag) => tag.name);
-  if (tags.length !== tagIds.length) return null;
-  return tags;
+  const uniqueIds = [...new Set(tagIds)];
+  const byId = new Map<string, { id: string; name: string }>();
+  for (let index = 0; index < uniqueIds.length; index += 30) {
+    const chunk = uniqueIds.slice(index, index + 30);
+    if (!chunk.length) continue;
+    const snapshot = await adminDb.collection("tags")
+      .where(FieldPath.documentId(), "in", chunk)
+      .select("name", "active", "status")
+      .get();
+    for (const doc of snapshot.docs) {
+      const data = doc.data();
+      const name = String(data.name ?? "").trim();
+      if (isActive(data) && name) byId.set(doc.id, { id: doc.id, name });
+    }
+  }
+  if (byId.size !== uniqueIds.length) return null;
+  return uniqueIds.map((id) => byId.get(id)!);
 }
 
 async function parseArticleForm(form: FormData) {
@@ -98,13 +112,17 @@ async function parseArticleForm(form: FormData) {
     return { error: "One or more SEO fields exceed the allowed length." } as const;
   }
 
-  const categoryRef = adminDb.collection("categories").doc(categoryId);
-  const categoryDoc = await categoryRef.get();
-  if (!categoryDoc.exists || !isActive(categoryDoc.data())) {
+  const categorySnapshot = await adminDb.collection("categories")
+    .where(FieldPath.documentId(), "==", categoryId)
+    .select("name", "active", "status")
+    .limit(1)
+    .get();
+  const categoryData = categorySnapshot.docs[0]?.data();
+  if (!categoryData || !isActive(categoryData)) {
     return { error: "The selected category is unavailable. Refresh and select another." } as const;
   }
 
-  const category = String(categoryDoc.data()?.name ?? "").trim();
+  const category = String(categoryData.name ?? "").trim();
   const tags = await readTags(tagIds);
   if (!tags) return { error: "One or more selected tags are unavailable. Refresh and try again." } as const;
 
@@ -124,84 +142,172 @@ async function parseArticleForm(form: FormData) {
   } as const;
 }
 
+type NewsListScope = "all" | "published" | "drafts";
+
+const NEWS_LIST_FIELDS = [
+  "title", "slug", "category", "categoryId", "summary", "imageUrl", "imagePath",
+  "reporterName", "reporterProfile.name", "location", "viewCount", "authorUid",
+  "authorName", "status", "isPublished", "published", "createdAt", "updatedAt",
+];
+const PUBLISHED_NEWS_FILTER = Filter.or(
+  Filter.where("status", "in", ["published", "approved", "live"]),
+  Filter.where("isPublished", "==", true),
+  Filter.where("published", "==", true),
+);
+
+function matchesNewsScope(data: Record<string, any>, role: string, uid: string, scope: NewsListScope) {
+  const published = isPubliclyPublished(data);
+  if (role === "reporter") return data.authorUid === uid && !published;
+  if (scope === "published") return published;
+  if (scope === "drafts") return !published;
+  return true;
+}
+
+function matchesNewsSearch(data: Record<string, any>, queryText: string) {
+  if (!queryText) return true;
+  return [
+    data.title, data.summary, data.category, data.authorName,
+    data.reporterName, data.reporterProfile?.name, data.location, data.slug,
+  ].map((value) => String(value ?? "")).join(" ").toLocaleLowerCase("hi-IN").includes(queryText);
+}
+
+function serializeNewsListItem(doc: FirebaseFirestore.QueryDocumentSnapshot) {
+  const data = doc.data();
+  return {
+    id: doc.id,
+    title: String(data.title ?? ""),
+    slug: String(data.slug ?? ""),
+    category: String(data.category ?? ""),
+    categoryId: String(data.categoryId ?? ""),
+    summary: String(data.summary ?? ""),
+    content: "",
+    contentHtml: "",
+    tags: [],
+    tagIds: [],
+    imageUrl: String(data.imageUrl ?? ""),
+    imagePath: String(data.imagePath ?? ""),
+    seo: {},
+    reporterProfile: data.reporterProfile?.name ? { name: String(data.reporterProfile.name) } : null,
+    reporterName: String(data.reporterName ?? data.reporterProfile?.name ?? ""),
+    location: String(data.location ?? ""),
+    viewCount: Number.isSafeInteger(data.viewCount) && data.viewCount >= 0 ? data.viewCount : 0,
+    authorUid: String(data.authorUid ?? ""),
+    authorName: String(data.authorName ?? ""),
+    status: String(data.status ?? (isPubliclyPublished(data) ? "published" : "draft")),
+    createdAt: dateValue(data.createdAt),
+    updatedAt: dateValue(data.updatedAt),
+  };
+}
+
+async function fetchNewsListPage(
+  role: string,
+  uid: string,
+  scope: NewsListScope,
+  cursorValue: string,
+  rawQuery: string,
+) {
+  const collection = adminDb.collection("news");
+  const cursor = decodeCmsCursor(cursorValue || null);
+  let query = collection.select(...NEWS_LIST_FIELDS);
+
+  if (scope === "published" && role !== "reporter") {
+    query = query.where(PUBLISHED_NEWS_FILTER);
+  }
+  if (role === "reporter") {
+    query = query.where("authorUid", "==", uid);
+  }
+
+  query = applyCmsCursor(cmsOrderByCreatedAt(query), cursor);
+
+  // Each request reads at most ten lightweight documents. Scope/search
+  // filtering is applied to this page and the cursor advances past every
+  // scanned document, so Load more continues without repeating or skipping.
+  const snapshot = await query.limit(CMS_PAGE_SIZE).get();
+  const items = snapshot.docs
+    .filter((doc) => matchesNewsScope(doc.data(), role, uid, scope))
+    .filter((doc) => matchesNewsSearch(doc.data(), rawQuery))
+    .map(serializeNewsListItem);
+  const lastDoc = snapshot.docs[snapshot.docs.length - 1];
+  const hasMore = snapshot.size === CMS_PAGE_SIZE;
+
+  return {
+    items,
+    nextCursor: hasMore && lastDoc ? cmsCreatedAtCursor(lastDoc) : null,
+    hasMore: Boolean(hasMore && lastDoc),
+  };
+}
+
+const getCachedNewsListPage = unstable_cache(
+  async (role: string, uid: string, scope: NewsListScope, cursor: string, queryText: string) =>
+    fetchNewsListPage(role, uid, scope, cursor, queryText),
+  ["shah-times-cms-news-list-page-v2"],
+  { revalidate: 30, tags: [CMS_CACHE_TAGS.news] },
+);
+
+function serializeFullNews(doc: FirebaseFirestore.DocumentSnapshot) {
+  const data = doc.data() ?? {};
+  return {
+    id: doc.id,
+    title: String(data.title ?? ""),
+    titleHtml: String(data.titleHtml ?? ""),
+    slug: String(data.slug ?? ""),
+    category: String(data.category ?? ""),
+    categoryId: String(data.categoryId ?? ""),
+    summary: String(data.summary ?? ""),
+    summaryHtml: String(data.summaryHtml ?? ""),
+    content: String(data.content ?? ""),
+    contentHtml: String(data.contentHtml ?? ""),
+    tags: Array.isArray(data.tags) ? data.tags : [],
+    tagIds: Array.isArray(data.tagIds) ? data.tagIds : [],
+    imageUrl: String(data.imageUrl ?? ""),
+    imagePath: String(data.imagePath ?? ""),
+    seo: data.seo ?? {},
+    reporterProfile: data.reporterProfile ?? null,
+    reporterName: String(data.reporterName ?? data.reporterProfile?.name ?? ""),
+    location: String(data.location ?? ""),
+    viewCount: Number.isSafeInteger(data.viewCount) && data.viewCount >= 0 ? data.viewCount : 0,
+    authorUid: String(data.authorUid ?? ""),
+    authorName: String(data.authorName ?? ""),
+    status: String(data.status ?? (isPubliclyPublished(data) ? "published" : "draft")),
+    createdAt: dateValue(data.createdAt),
+    updatedAt: dateValue(data.updatedAt),
+  };
+}
+
 export async function GET(request: NextRequest) {
   try {
     const auth = await currentUser();
     if (!auth.user) return auth.response;
 
-    const scope = request.nextUrl.searchParams.get("scope") ?? "all";
-    if (!["all", "published", "drafts"].includes(scope)) {
-      return NextResponse.json({ error: "Invalid news filter." }, { status: 400 });
+    const id = request.nextUrl.searchParams.get("id")?.trim() ?? "";
+    if (id) {
+      if (id.includes("/")) return NextResponse.json({ error: "Invalid news article." }, { status: 400 });
+      const snapshot = await adminDb.collection("news").doc(id).get();
+      if (!snapshot.exists) return NextResponse.json({ error: "News article not found." }, { status: 404 });
+      const data = snapshot.data() ?? {};
+      if (auth.user.role === "reporter" && (data.authorUid !== auth.user.uid || isPubliclyPublished(data))) {
+        return NextResponse.json({ error: "You can only edit your own unpublished drafts." }, { status: 403 });
+      }
+      if (auth.user.role !== "reporter" && auth.user.role !== "admin" && auth.user.role !== "verifier") {
+        return NextResponse.json({ error: "You are not authorized to view this article." }, { status: 403 });
+      }
+      return NextResponse.json({ item: serializeFullNews(snapshot) }, { headers: { "Cache-Control": "private, no-store" } });
     }
 
+    const scopeValue = request.nextUrl.searchParams.get("scope") ?? "all";
+    if (!["all", "published", "drafts"].includes(scopeValue)) {
+      return NextResponse.json({ error: "Invalid news filter." }, { status: 400 });
+    }
+    const scope = scopeValue as NewsListScope;
     if (auth.user.role === "reporter" && scope !== "drafts") {
       return NextResponse.json({ error: "You can only view your own drafts here." }, { status: 403 });
     }
 
-    // Read the collection without orderBy so legacy documents that predate
-    // createdAt are not silently excluded from All News / Published News.
-    const snapshot = await adminDb.collection("news").limit(1000).get();
-    let docs = [...snapshot.docs].sort((a, b) => {
-      const left = a.data().createdAt?.toMillis?.() ?? 0;
-      const right = b.data().createdAt?.toMillis?.() ?? 0;
-      return right - left;
-    });
+    const cursor = request.nextUrl.searchParams.get("cursor") ?? "";
+    const queryText = (request.nextUrl.searchParams.get("q") ?? "").trim().toLocaleLowerCase("hi-IN").slice(0, 120);
+    const result = await getCachedNewsListPage(auth.user.role, auth.user.uid, scope, cursor, queryText);
 
-    const publishedStatuses = new Set(["published", "approved", "live"]);
-    const isPublishedDocument = (data: { status?: unknown; isPublished?: boolean; published?: boolean }) =>
-      publishedStatuses.has(String(data.status ?? "").toLowerCase())
-      || data.isPublished === true
-      || data.published === true;
-
-    if (auth.user.role === "reporter") {
-      docs = docs.filter((doc) =>
-        doc.data().authorUid === auth.user!.uid
-        && !isPublishedDocument(doc.data())
-      );
-    } else if (scope === "published") {
-      docs = docs.filter((doc) => isPublishedDocument(doc.data()));
-    } else if (scope === "drafts") {
-      // Legacy records may use pending_verification, submitted, rejected or
-      // pending_review rather than the newer exact "draft" status.
-      docs = docs.filter((doc) => !isPublishedDocument(doc.data()));
-    }
-
-    const items = docs.map((doc) => {
-      const data = doc.data();
-      return {
-        id: doc.id,
-        title: String(data.title ?? ""),
-        titleHtml: String(data.titleHtml ?? ""),
-        slug: String(data.slug ?? ""),
-        category: String(data.category ?? ""),
-        categoryId: String(data.categoryId ?? ""),
-        summary: String(data.summary ?? ""),
-        summaryHtml: String(data.summaryHtml ?? ""),
-        content: String(data.content ?? ""),
-        contentHtml: String(data.contentHtml ?? ""),
-        tags: Array.isArray(data.tags) ? data.tags : [],
-        tagIds: Array.isArray(data.tagIds) ? data.tagIds : [],
-        imageUrl: String(data.imageUrl ?? ""),
-        imagePath: String(data.imagePath ?? ""),
-        seo: data.seo ?? {},
-        reporterProfile: data.reporterProfile ?? null,
-        reporterName: String(data.reporterName ?? data.reporterProfile?.name ?? ""),
-        location: String(data.location ?? ""),
-        viewCount: Number.isSafeInteger(data.viewCount) && data.viewCount >= 0
-          ? data.viewCount
-          : 0,
-        authorUid: String(data.authorUid ?? ""),
-        authorName: String(data.authorName ?? ""),
-        status: String(
-          data.status
-          ?? (data.isPublished === true || data.published === true ? "published" : "draft")
-        ),
-        createdAt: dateValue(data.createdAt),
-        updatedAt: dateValue(data.updatedAt),
-      };
-    });
-
-    return NextResponse.json({ items });
+    return NextResponse.json(result, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     console.error("News list loading failed:", error);
     return NextResponse.json({ error: "Unable to load news articles." }, { status: 500 });
@@ -228,8 +334,18 @@ export async function PATCH(request: NextRequest) {
       }
 
       const ref = adminDb.collection("news").doc(id);
-      const existing = await ref.get();
-      if (!existing.exists) return NextResponse.json({ error: "News article not found." }, { status: 404 });
+      const existingSnapshot = await adminDb.collection("news")
+        .where(FieldPath.documentId(), "==", id)
+        .select(
+          "title", "titleHtml", "slug", "category", "categoryId", "categorySlug",
+          "summary", "summaryHtml", "tags", "tagIds", "imageUrl", "location",
+          "reporterName", "reporterProfile.name", "authorName", "authorUid", "status",
+          "isPublished", "published", "viewCount", "createdAt", "publishedAt", "updatedAt", "readTime",
+        )
+        .limit(1)
+        .get();
+      const existing = existingSnapshot.docs[0];
+      if (!existing) return NextResponse.json({ error: "News article not found." }, { status: 404 });
 
       // All News can update the website's manually maintained view count.
       // Keep this separate from publication-status changes so the existing
@@ -248,6 +364,12 @@ export async function PATCH(request: NextRequest) {
           updatedAt: FieldValue.serverTimestamp(),
         });
 
+        if (isPubliclyPublished(existing.data() ?? {})) {
+          await syncPublicNewsIndex(id, { ...(existing.data() ?? {}), viewCount });
+          await revalidateWebsiteContent("news");
+        }
+        invalidateCmsCache(CMS_CACHE_TAGS.news, CMS_CACHE_TAGS.dashboard);
+
         return NextResponse.json({
           success: true,
           id,
@@ -261,22 +383,33 @@ export async function PATCH(request: NextRequest) {
         return NextResponse.json({ error: "Invalid publication status." }, { status: 400 });
       }
 
+      const publishedAt = status === "published" ? FieldValue.serverTimestamp() : undefined;
       await ref.update({
         status,
         isPublished: status === "published",
         published: status === "published",
         ...(status === "published" ? {
-          publishedAt: FieldValue.serverTimestamp(),
+          publishedAt,
           publishedBy: auth.user.uid,
           publishedByName: auth.user.name || auth.user.email,
         } : {}),
         updatedBy: auth.user.uid,
         updatedAt: FieldValue.serverTimestamp(),
       });
+      await syncPublicNewsIndex(id, {
+        ...(existing.data() ?? {}),
+        status,
+        isPublished: status === "published",
+        published: status === "published",
+        ...(publishedAt ? { publishedAt } : {}),
+      });
+      invalidateCmsCache(CMS_CACHE_TAGS.news, CMS_CACHE_TAGS.dashboard, CMS_CACHE_TAGS.specialCoverage);
+      const websiteRevalidated = await revalidateWebsiteContent("news");
       return NextResponse.json({
         success: true,
         id,
         status,
+        websiteRevalidated,
         message: status === "published" ? "News published successfully." : "News moved back to drafts.",
       });
     }
@@ -306,7 +439,7 @@ export async function PATCH(request: NextRequest) {
     }
 
     const article = parsed.value;
-    const duplicate = await adminDb.collection("news").where("slug", "==", article.slug).limit(5).get();
+    const duplicate = await adminDb.collection("news").where("slug", "==", article.slug).select("slug").limit(5).get();
     if (duplicate.docs.some((doc) => doc.id !== id)) {
       return NextResponse.json({ error: "This article URL already exists. Use a different slug." }, { status: 409 });
     }
@@ -363,6 +496,14 @@ export async function PATCH(request: NextRequest) {
       updatedAt: FieldValue.serverTimestamp(),
     });
 
+    const updatedArticle = { ...existingData, ...article, imageUrl, imagePath, reporterProfile, updatedAt: new Date() };
+    let websiteRevalidated = false;
+    if (isPubliclyPublished(updatedArticle)) {
+      await syncPublicNewsIndex(id, updatedArticle);
+      websiteRevalidated = await revalidateWebsiteContent("news");
+    }
+    invalidateCmsCache(CMS_CACHE_TAGS.news, CMS_CACHE_TAGS.dashboard, CMS_CACHE_TAGS.specialCoverage);
+
     if (oldImagePath && oldImagePath !== imagePath) {
       try { await adminStorage.bucket().file(oldImagePath).delete(); } catch {}
     }
@@ -372,6 +513,7 @@ export async function PATCH(request: NextRequest) {
       message: "News article updated successfully.",
       id,
       status: existingData.status ?? "draft",
+      websiteRevalidated,
     });
   } catch (error) {
     console.error("News update failed:", error);
@@ -397,31 +539,40 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: "Invalid news article." }, { status: 400 });
     }
 
-    const ref = adminDb.collection("news").doc(id);
-    const snapshot = await ref.get();
-    if (!snapshot.exists) {
+    const matches = await adminDb.collection("news")
+      .where(FieldPath.documentId(), "==", id)
+      .select("imagePath", "contentHtml")
+      .limit(1)
+      .get();
+    const snapshot = matches.docs[0];
+    if (!snapshot) {
       return NextResponse.json({ error: "News article not found." }, { status: 404 });
     }
 
     const data = snapshot.data() ?? {};
-    await ref.delete();
+    await snapshot.ref.delete();
+    await deletePublicNewsIndex(id);
 
     // Remove references from special-coverage groups so the website cannot
     // retain a dangling link to a deleted story.
-    const coverages = await adminDb.collection("specialCoverage").get();
-    const batch = adminDb.batch();
-    let changed = false;
-    for (const coverage of coverages.docs) {
-      const currentIds = Array.isArray(coverage.data().newsIds) ? coverage.data().newsIds : [];
-      if (currentIds.includes(id)) {
+    const coverages = await adminDb.collection("specialCoverage")
+      .where("newsIds", "array-contains", id)
+      .select("newsIds")
+      .get();
+    if (!coverages.empty) {
+      const batch = adminDb.batch();
+      for (const coverage of coverages.docs) {
+        const currentIds = Array.isArray(coverage.data().newsIds) ? coverage.data().newsIds : [];
         batch.update(coverage.ref, {
           newsIds: currentIds.filter((newsId: unknown) => newsId !== id),
           updatedAt: FieldValue.serverTimestamp(),
         });
-        changed = true;
       }
+      await batch.commit();
     }
-    if (changed) await batch.commit();
+    invalidateCmsCache(CMS_CACHE_TAGS.news, CMS_CACHE_TAGS.dashboard, CMS_CACHE_TAGS.specialCoverage);
+    await revalidateWebsiteContent("news");
+    await revalidateWebsiteContent("specialCoverage");
 
     const imagePaths = new Set<string>();
     const featuredPath = typeof data.imagePath === "string" ? data.imagePath : "";

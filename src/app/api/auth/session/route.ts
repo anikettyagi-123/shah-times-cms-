@@ -1,5 +1,6 @@
 
 import { NextRequest, NextResponse } from "next/server";
+import { FieldPath } from "firebase-admin/firestore";
 import { adminAuth, adminDb } from "@/lib/firebase/admin";
 
 const COOKIE_NAME = "__session";
@@ -30,12 +31,15 @@ export async function POST(request: NextRequest) {
 
     const decodedToken = await adminAuth.verifyIdToken(idToken);
 
-    const userDoc = await adminDb
+    const userSnapshot = await adminDb
       .collection("users")
-      .doc(decodedToken.uid)
+      .where(FieldPath.documentId(), "==", decodedToken.uid)
+      .select("name", "role", "status")
+      .limit(1)
       .get();
+    const userDoc = userSnapshot.docs[0];
 
-    if (!userDoc.exists) {
+    if (!userDoc) {
       return NextResponse.json(
         { error: "Your account is not authorized for CMS access." },
         { status: 403 }

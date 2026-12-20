@@ -1,8 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "crypto";
-import { FieldValue } from "firebase-admin/firestore";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
+import { unstable_cache } from "next/cache";
 import { getCmsUser } from "@/lib/firebase/session";
 import { adminDb, adminStorage } from "@/lib/firebase/admin";
+import { CMS_CACHE_TAGS, invalidateCmsCache, revalidateWebsiteContent } from "@/lib/cms-cache";
+import { syncPublicNewsIndex } from "@/lib/public-news-index";
 import {
   plainTextToNewsHtml,
   richHtmlToText,
@@ -54,7 +57,7 @@ const IMPORTANT_DEFAULT_TAGS = [
 
 async function getTagsWithDefaults() {
   const collection = adminDb.collection("tags");
-  const snapshot = await collection.get();
+  const snapshot = await collection.select("name", "active", "status").get();
   const existing = new Set(
     snapshot.docs.map((doc) =>
       String(doc.data().name ?? "").trim().toLocaleLowerCase()
@@ -88,51 +91,47 @@ async function getTagsWithDefaults() {
 
   if (!changed) return snapshot;
   await batch.commit();
-  return collection.get();
+  return collection.select("name", "active", "status").get();
 }
+
+async function fetchNewsOptions() {
+  const [categorySnapshot, tagSnapshot] = await Promise.all([
+    adminDb.collection("categories").select("name", "active", "status").get(),
+    getTagsWithDefaults(),
+  ]);
+
+  const categories = categorySnapshot.docs
+    .filter((doc) => isActive(doc.data()))
+    .map((doc) => ({ id: doc.id, name: String(doc.data().name ?? "").trim() }))
+    .filter((item) => item.name)
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const tags = tagSnapshot.docs
+    .filter((doc) => isActive(doc.data()))
+    .map((doc) => ({ id: doc.id, name: String(doc.data().name ?? "").trim() }))
+    .filter((item) => item.name)
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  return { categories, tags };
+}
+
+const getCachedNewsOptions = unstable_cache(
+  fetchNewsOptions,
+  ["shah-times-cms-news-options-v1"],
+  { revalidate: 120, tags: [CMS_CACHE_TAGS.taxonomy] },
+);
 
 export async function GET() {
   try {
     const user = await getCmsUser();
-
     if (!user) {
-      return NextResponse.json(
-        { error: "Please sign in to continue." },
-        { status: 401 }
-      );
+      return NextResponse.json({ error: "Please sign in to continue." }, { status: 401 });
     }
-
-    const [categorySnapshot, tagSnapshot] = await Promise.all([
-      adminDb.collection("categories").get(),
-      getTagsWithDefaults(),
-    ]);
-
-    const categories = categorySnapshot.docs
-      .filter((doc) => isActive(doc.data()))
-      .map((doc) => ({
-        id: doc.id,
-        name: String(doc.data().name ?? "").trim(),
-      }))
-      .filter((item) => item.name)
-      .sort((a, b) => a.name.localeCompare(b.name));
-
-    const tags = tagSnapshot.docs
-      .filter((doc) => isActive(doc.data()))
-      .map((doc) => ({
-        id: doc.id,
-        name: String(doc.data().name ?? "").trim(),
-      }))
-      .filter((item) => item.name)
-      .sort((a, b) => a.name.localeCompare(b.name));
-
-    return NextResponse.json({ categories, tags });
+    const options = await getCachedNewsOptions();
+    return NextResponse.json(options, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     console.error("Loading news options failed:", error);
-
-    return NextResponse.json(
-      { error: "Unable to load categories and tags." },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: "Unable to load categories and tags." }, { status: 500 });
   }
 }
 
@@ -311,10 +310,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const categoryRef = adminDb.collection("categories").doc(categoryId);
-    const categorySnapshot = await categoryRef.get();
+    const categorySnapshot = await adminDb.collection("categories")
+      .where(FieldPath.documentId(), "==", categoryId)
+      .select("name", "active", "status")
+      .limit(1)
+      .get();
+    const categoryDoc = categorySnapshot.docs[0];
 
-    if (!categorySnapshot.exists || !isActive(categorySnapshot.data()!)) {
+    if (!categoryDoc || !isActive(categoryDoc.data())) {
       return NextResponse.json(
         {
           error:
@@ -324,7 +327,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const categoryName = String(categorySnapshot.data()?.name ?? "").trim();
+    const categoryName = String(categoryDoc.data()?.name ?? "").trim();
 
     if (!categoryName) {
       return NextResponse.json(
@@ -333,17 +336,20 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const tagDocs = await Promise.all(
-      selectedTagIds.map((id) => adminDb.collection("tags").doc(id).get())
-    );
-
-    const selectedTags = tagDocs
-      .filter((doc) => doc.exists && isActive(doc.data()!))
-      .map((doc) => ({
-        id: doc.id,
-        name: String(doc.data()?.name ?? "").trim(),
-      }))
-      .filter((tag) => tag.name);
+    const tagSnapshot = selectedTagIds.length
+      ? await adminDb.collection("tags")
+          .where(FieldPath.documentId(), "in", selectedTagIds)
+          .select("name", "active", "status")
+          .get()
+      : null;
+    const tagMap = new Map((tagSnapshot?.docs ?? []).map((doc) => {
+      const data = doc.data();
+      return [doc.id, { id: doc.id, name: String(data.name ?? "").trim(), active: isActive(data) }] as const;
+    }));
+    const selectedTags = selectedTagIds
+      .map((id) => tagMap.get(id))
+      .filter((tag): tag is { id: string; name: string; active: boolean } => Boolean(tag?.active && tag.name))
+      .map(({ id, name }) => ({ id, name }));
 
     if (selectedTags.length !== selectedTagIds.length) {
       return NextResponse.json(
@@ -358,6 +364,7 @@ export async function POST(request: NextRequest) {
     const duplicateSlug = await adminDb
       .collection("news")
       .where("slug", "==", slug)
+      .select("slug")
       .limit(1)
       .get();
 
@@ -465,10 +472,25 @@ export async function POST(request: NextRequest) {
           : {}),
     });
 
+    let websiteRevalidated = false;
+    if (status === "published") {
+      await syncPublicNewsIndex(newsRef.id, {
+        title, titleHtml, slug, category: categoryName, categoryId,
+        tags: selectedTags.map((tag) => tag.name),
+        tagIds: selectedTags.map((tag) => tag.id),
+        summary, summaryHtml, reporterName, reporterProfile, location,
+        imageUrl, viewCount: 0, status, isPublished: true, published: true,
+        authorUid: user.uid, authorName: user.name || user.email,
+      });
+      websiteRevalidated = await revalidateWebsiteContent("news");
+    }
+    invalidateCmsCache(CMS_CACHE_TAGS.news, CMS_CACHE_TAGS.dashboard, CMS_CACHE_TAGS.specialCoverage);
+
     return NextResponse.json({
       success: true,
       id: newsRef.id,
       status,
+      websiteRevalidated,
       message:
         status === "draft"
           ? "News saved as draft."

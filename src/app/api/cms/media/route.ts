@@ -1,8 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "crypto";
-import { FieldValue } from "firebase-admin/firestore";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
+import { unstable_cache } from "next/cache";
 import { getCmsUser } from "@/lib/firebase/session";
 import { adminDb, adminStorage } from "@/lib/firebase/admin";
+import { applyCmsCursor, CMS_PAGE_SIZE, cmsCreatedAtCursor, cmsOrderByCreatedAt, decodeCmsCursor } from "@/lib/cms-pagination";
+import { CMS_CACHE_TAGS, invalidateCmsCache, revalidateWebsiteContent } from "@/lib/cms-cache";
 
 export const runtime = "nodejs";
 
@@ -69,6 +72,28 @@ async function currentUser() {
   return { user, response: null };
 }
 
+async function fetchMediaPage(kind: MediaKind, cursorValue: string) {
+  const collection = adminDb.collection(kind === "video" ? "videos" : "shorts");
+  const cursor = decodeCmsCursor(cursorValue || null);
+  let query = cmsOrderByCreatedAt(collection.select(
+    "kind", "title", "youtubeUrl", "youtubeVideoId", "thumbnailUrl",
+    "thumbnailSource", "status", "createdAt", "updatedAt",
+  ));
+  query = applyCmsCursor(query, cursor);
+  const snapshot = await query.limit(CMS_PAGE_SIZE).get();
+  const hasMore = snapshot.size === CMS_PAGE_SIZE;
+  const pageDocs = snapshot.docs;
+  const items = pageDocs.map(serialize);
+  const lastDoc = pageDocs[pageDocs.length - 1];
+  return { items, nextCursor: hasMore && lastDoc ? cmsCreatedAtCursor(lastDoc) : null, hasMore };
+}
+
+const getCachedMediaPage = unstable_cache(
+  async (kind: MediaKind, cursor: string) => fetchMediaPage(kind, cursor),
+  ["shah-times-cms-media-page-v1"],
+  { revalidate: 45, tags: [CMS_CACHE_TAGS.media] },
+);
+
 export async function GET(request: NextRequest) {
   try {
     const auth = await currentUser();
@@ -78,19 +103,9 @@ export async function GET(request: NextRequest) {
     if (!kind) {
       return NextResponse.json({ error: "Choose Videos or YouTube Shorts." }, { status: 400 });
     }
-
-    const snapshot = await adminDb
-      .collection(kind === "video" ? "videos" : "shorts")
-      .limit(500)
-      .get();
-
-    const items = snapshot.docs.map(serialize).sort((a, b) => {
-      const left = a.createdAt ? Date.parse(a.createdAt) : 0;
-      const right = b.createdAt ? Date.parse(b.createdAt) : 0;
-      return right - left;
-    });
-
-    return NextResponse.json({ items });
+    const cursor = request.nextUrl.searchParams.get("cursor") ?? "";
+    const result = await getCachedMediaPage(kind, cursor);
+    return NextResponse.json(result, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     console.error("Media loading failed:", error);
     return NextResponse.json({ error: "Unable to load media." }, { status: 500 });
@@ -172,6 +187,9 @@ export async function POST(request: NextRequest) {
       updatedAt: FieldValue.serverTimestamp(),
     });
 
+    invalidateCmsCache(CMS_CACHE_TAGS.media);
+    await revalidateWebsiteContent("media");
+
     return NextResponse.json({
       success: true,
       item: {
@@ -214,11 +232,14 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: "Check the title and YouTube link." }, { status: 400 });
     }
 
-    const ref = adminDb.collection(kind === "video" ? "videos" : "shorts").doc(id);
-    const existing = await ref.get();
-    if (!existing.exists) return NextResponse.json({ error: "Media item not found." }, { status: 404 });
-
-    const current = existing.data()!;
+    const collection = adminDb.collection(kind === "video" ? "videos" : "shorts");
+    const ref = collection.doc(id);
+    const existing = await collection.where(FieldPath.documentId(), "==", id)
+      .select("thumbnailPath", "thumbnailSource", "youtubeVideoId")
+      .limit(1)
+      .get();
+    const current = existing.docs[0]?.data();
+    if (!current) return NextResponse.json({ error: "Media item not found." }, { status: 404 });
     const updates: Record<string, unknown> = {
       title,
       youtubeUrl,
@@ -269,6 +290,8 @@ export async function PATCH(request: NextRequest) {
       try { await adminStorage.bucket().file(String(current.thumbnailPath)).delete(); } catch {}
     }
 
+    invalidateCmsCache(CMS_CACHE_TAGS.media);
+    await revalidateWebsiteContent("media");
     return NextResponse.json({ success: true, message: "Media item updated." });
   } catch (error) {
     console.error("Media update failed:", error);
@@ -291,16 +314,22 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: "Invalid media item." }, { status: 400 });
     }
 
-    const ref = adminDb.collection(kind === "video" ? "videos" : "shorts").doc(id);
-    const doc = await ref.get();
-    if (!doc.exists) return NextResponse.json({ error: "Media item not found." }, { status: 404 });
+    const collection = adminDb.collection(kind === "video" ? "videos" : "shorts");
+    const ref = collection.doc(id);
+    const doc = await collection.where(FieldPath.documentId(), "==", id)
+      .select("thumbnailPath")
+      .limit(1)
+      .get();
+    if (doc.empty) return NextResponse.json({ error: "Media item not found." }, { status: 404 });
 
-    const path = doc.data()?.thumbnailPath;
+    const path = doc.docs[0].get("thumbnailPath");
     await ref.delete();
     if (path) {
       try { await adminStorage.bucket().file(String(path)).delete(); } catch {}
     }
 
+    invalidateCmsCache(CMS_CACHE_TAGS.media);
+    await revalidateWebsiteContent("media");
     return NextResponse.json({ success: true, message: "Media item deleted." });
   } catch (error) {
     console.error("Media deletion failed:", error);

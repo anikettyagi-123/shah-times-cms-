@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { FieldValue } from "firebase-admin/firestore";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
+import { unstable_cache } from "next/cache";
 import { getCmsUser } from "@/lib/firebase/session";
 import { adminDb } from "@/lib/firebase/admin";
+import { applyCmsCursor, CMS_PAGE_SIZE, cmsCreatedAtCursor, cmsOrderByCreatedAt, decodeCmsCursor } from "@/lib/cms-pagination";
+import { CMS_CACHE_TAGS, invalidateCmsCache, revalidateWebsiteContent } from "@/lib/cms-cache";
 
 export const runtime = "nodejs";
 
@@ -26,18 +29,29 @@ function serialize(doc: FirebaseFirestore.QueryDocumentSnapshot) {
   };
 }
 
-export async function GET() {
+async function fetchLiveNewsPage(cursorValue: string) {
+  let query = cmsOrderByCreatedAt(adminDb.collection("liveNews").select("text", "active", "createdAt"));
+  query = applyCmsCursor(query, decodeCmsCursor(cursorValue || null));
+  const snapshot = await query.limit(CMS_PAGE_SIZE).get();
+  const hasMore = snapshot.size === CMS_PAGE_SIZE;
+  const pageDocs = snapshot.docs;
+  const items = pageDocs.map(serialize);
+  const lastDoc = pageDocs[pageDocs.length - 1];
+  return { items, nextCursor: hasMore && lastDoc ? cmsCreatedAtCursor(lastDoc) : null, hasMore };
+}
+
+const getCachedLiveNewsPage = unstable_cache(
+  async (cursor: string) => fetchLiveNewsPage(cursor),
+  ["shah-times-cms-live-news-page-v1"],
+  { revalidate: 20, tags: [CMS_CACHE_TAGS.liveNews] },
+);
+
+export async function GET(request: NextRequest) {
   try {
     const auth = await requireEditorialUser();
     if (!auth.user) return auth.response;
-
-    const snapshot = await adminDb.collection("liveNews").limit(500).get();
-    const items = snapshot.docs.map(serialize).sort((a, b) => {
-      const left = a.createdAt ? Date.parse(a.createdAt) : 0;
-      const right = b.createdAt ? Date.parse(b.createdAt) : 0;
-      return right - left;
-    });
-    return NextResponse.json({ items });
+    const result = await getCachedLiveNewsPage(request.nextUrl.searchParams.get("cursor") ?? "");
+    return NextResponse.json(result, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     console.error("Live news loading failed:", error);
     return NextResponse.json({ error: "Unable to load live news updates." }, { status: 500 });
@@ -67,6 +81,8 @@ export async function POST(request: NextRequest) {
       updatedAt: FieldValue.serverTimestamp(),
     });
 
+    invalidateCmsCache(CMS_CACHE_TAGS.liveNews);
+    await revalidateWebsiteContent("news");
     return NextResponse.json({ success: true, message: "Live update published.", id: ref.id });
   } catch (error) {
     console.error("Live news creation failed:", error);
@@ -87,11 +103,17 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: "Invalid live update details." }, { status: 400 });
     }
 
-    const ref = adminDb.collection("liveNews").doc(id);
-    const doc = await ref.get();
-    if (!doc.exists) return NextResponse.json({ error: "Live update not found." }, { status: 404 });
+    const collection = adminDb.collection("liveNews");
+    const ref = collection.doc(id);
+    const doc = await collection.where(FieldPath.documentId(), "==", id)
+      .select("active")
+      .limit(1)
+      .get();
+    if (doc.empty) return NextResponse.json({ error: "Live update not found." }, { status: 404 });
 
     await ref.update({ active, updatedAt: FieldValue.serverTimestamp(), updatedBy: auth.user.uid });
+    invalidateCmsCache(CMS_CACHE_TAGS.liveNews);
+    await revalidateWebsiteContent("news");
     return NextResponse.json({ success: true, message: active ? "Live update is active." : "Live update hidden." });
   } catch (error) {
     console.error("Live news update failed:", error);
@@ -109,6 +131,8 @@ export async function DELETE(request: NextRequest) {
     if (!id || id.includes("/")) return NextResponse.json({ error: "Invalid live update." }, { status: 400 });
 
     await adminDb.collection("liveNews").doc(id).delete();
+    invalidateCmsCache(CMS_CACHE_TAGS.liveNews);
+    await revalidateWebsiteContent("news");
     return NextResponse.json({ success: true, message: "Live update deleted." });
   } catch (error) {
     console.error("Live news deletion failed:", error);

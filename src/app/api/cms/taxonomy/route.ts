@@ -2,9 +2,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { FieldValue } from "firebase-admin/firestore";
 import { randomUUID } from "crypto";
+import { unstable_cache } from "next/cache";
 
 import { getCmsUser } from "@/lib/firebase/session";
 import { adminDb } from "@/lib/firebase/admin";
+import { CMS_CACHE_TAGS, invalidateCmsCache, revalidateWebsiteContent } from "@/lib/cms-cache";
 
 export const runtime = "nodejs";
 
@@ -141,14 +143,21 @@ function getBuiltInItems(type: TaxonomyType) {
  * This also prevents duplicate default names if an Admin
  * has already manually created one of them.
  */
+const getCachedTaxonomyNames = unstable_cache(
+  async (type: TaxonomyType) => {
+    const snapshot = await adminDb.collection(collectionName(type)).select("name").get();
+    return snapshot.docs.map((doc) => ({ id: doc.id, name: String(doc.data().name ?? "") }));
+  },
+  ["shah-times-cms-taxonomy-names-v1"],
+  { revalidate: 3600, tags: [CMS_CACHE_TAGS.taxonomy] },
+);
+
 async function ensureBuiltInItems(type: TaxonomyType) {
   const collection = adminDb.collection(collectionName(type));
-  const snapshot = await collection.get();
+  const existingItems = await getCachedTaxonomyNames(type);
 
   const existingNames = new Set(
-    snapshot.docs.map((doc) =>
-      normalizeName(String(doc.data().name ?? ""))
-    )
+    existingItems.map((item) => normalizeName(item.name))
   );
 
   const batch = adminDb.batch();
@@ -164,7 +173,7 @@ async function ensureBuiltInItems(type: TaxonomyType) {
     let ref = collection.doc(item.id);
 
     // Avoid overwriting an unrelated record with the same document ID.
-    if (snapshot.docs.some((doc) => doc.id === item.id)) {
+    if (existingItems.some((doc) => doc.id === item.id)) {
       ref = collection.doc(
         `${item.id}-${randomUUID().slice(0, 8)}`
       );
@@ -186,6 +195,7 @@ async function ensureBuiltInItems(type: TaxonomyType) {
 
   if (hasChanges) {
     await batch.commit();
+    invalidateCmsCache(CMS_CACHE_TAGS.taxonomy);
   }
 }
 
@@ -249,11 +259,26 @@ export async function GET(request: NextRequest) {
     // Initialize Hindi defaults before returning records.
     await ensureBuiltInItems(type);
 
-    const snapshot = await adminDb
-      .collection(collectionName(type))
-      .get();
+    const items = await getCachedTaxonomyItems(type);
 
-    const items = snapshot.docs
+    return NextResponse.json({ items });
+  } catch (error) {
+    console.error("Taxonomy loading failed:", error);
+
+    return NextResponse.json(
+      { error: "Unable to load records." },
+      { status: 500 }
+    );
+  }
+}
+
+async function fetchTaxonomyItems(type: TaxonomyType) {
+  const snapshot = await adminDb
+    .collection(collectionName(type))
+    .select("name", "active", "status", "isBuiltIn", "createdAt", "updatedAt")
+    .get();
+
+  const items = snapshot.docs
       .map((doc) => {
         const data = doc.data();
 
@@ -271,16 +296,14 @@ export async function GET(request: NextRequest) {
       .filter((item) => item.name.trim())
       .sort((a, b) => a.name.localeCompare(b.name, "hi"));
 
-    return NextResponse.json({ items });
-  } catch (error) {
-    console.error("Taxonomy loading failed:", error);
-
-    return NextResponse.json(
-      { error: "Unable to load records." },
-      { status: 500 }
-    );
-  }
+  return items;
 }
+
+const getCachedTaxonomyItems = unstable_cache(
+  async (type: TaxonomyType) => fetchTaxonomyItems(type),
+  ["shah-times-cms-taxonomy-v1"],
+  { revalidate: 3600, tags: [CMS_CACHE_TAGS.taxonomy] },
+);
 
 export async function POST(request: NextRequest) {
   try {
@@ -316,7 +339,7 @@ export async function POST(request: NextRequest) {
     }
 
     const collection = adminDb.collection(collectionName(type));
-    const existing = await collection.get();
+    const existing = await collection.select("name").get();
 
     const duplicate = existing.docs.some(
       (doc) =>
@@ -343,6 +366,8 @@ export async function POST(request: NextRequest) {
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     });
+    invalidateCmsCache(CMS_CACHE_TAGS.taxonomy);
+    await revalidateWebsiteContent("taxonomy");
 
     return NextResponse.json({
       success: true,
@@ -427,7 +452,7 @@ export async function PATCH(request: NextRequest) {
     }
 
     if (name !== undefined) {
-      const existing = await collection.get();
+      const existing = await collection.select("name").get();
 
       const duplicate = existing.docs.some(
         (doc) =>
@@ -458,6 +483,8 @@ export async function PATCH(request: NextRequest) {
     }
 
     await ref.update(updates);
+    invalidateCmsCache(CMS_CACHE_TAGS.taxonomy);
+    await revalidateWebsiteContent("taxonomy");
 
     return NextResponse.json({
       success: true,

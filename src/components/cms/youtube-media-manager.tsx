@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Clapperboard, ExternalLink, ImagePlus, Loader2, Pencil, PlayCircle, RefreshCw, Trash2, UploadCloud, Video, X } from "lucide-react";
 
 type MediaKind = "video" | "short";
@@ -42,35 +42,50 @@ export default function YoutubeMediaManager({ kind }: { kind: MediaKind }) {
   const [youtubeUrl, setYoutubeUrl] = useState("");
   const [thumbnail, setThumbnail] = useState<File | null>(null);
   const [editingId, setEditingId] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [savedOpen, setSavedOpen] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   const videoId = extractYoutubeId(youtubeUrl);
   const autoThumbnail = videoId ? `https://img.youtube.com/vi/${videoId}/hqdefault.jpg` : "";
 
-  async function load() {
-    setLoading(true);
+  async function load(options: { append?: boolean } = {}) {
+    const append = options.append === true;
+    if (append && !nextCursor) return;
+    if (append) setLoadingMore(true);
+    else setLoading(true);
     setError("");
     try {
-      const response = await fetch(`/api/cms/media?kind=${kind}`, { cache: "no-store" });
+      const params = new URLSearchParams({ kind });
+      if (append && nextCursor) params.set("cursor", nextCursor);
+      const response = await fetch(`/api/cms/media?${params.toString()}`, { cache: "no-store" });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Unable to load media.");
-      setItems(Array.isArray(result.items) ? result.items : []);
+      const nextItems = Array.isArray(result.items) ? result.items as MediaItem[] : [];
+      setItems((current) => append ? [...current, ...nextItems.filter((item) => !current.some((existing) => existing.id === item.id))] : nextItems);
+      setNextCursor(typeof result.nextCursor === "string" ? result.nextCursor : null);
+      setHasMore(result.hasMore === true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to load media.");
     } finally {
       setLoading(false);
+      setLoadingMore(false);
     }
   }
 
-  useEffect(() => {
-    // Loading from the selected collection updates local request state.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    void load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kind]);
+  async function toggleSaved() {
+    if (savedOpen) {
+      setSavedOpen(false);
+      return;
+    }
+    setSavedOpen(true);
+    if (items.length === 0) await load();
+  }
 
   function resetForm() {
     setTitle("");
@@ -122,7 +137,7 @@ export default function YoutubeMediaManager({ kind }: { kind: MediaKind }) {
 
       setMessage(result.message || "Saved successfully.");
       resetForm();
-      await load();
+      if (savedOpen) await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to save media.");
     } finally {
@@ -144,7 +159,7 @@ export default function YoutubeMediaManager({ kind }: { kind: MediaKind }) {
       if (!response.ok) throw new Error(result.error || "Unable to delete item.");
       setMessage(result.message || "Deleted.");
       if (editingId === item.id) resetForm();
-      await load();
+      if (savedOpen) await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to delete item.");
     }
@@ -161,8 +176,8 @@ export default function YoutubeMediaManager({ kind }: { kind: MediaKind }) {
           <h1 className="mt-1 flex items-center gap-3 text-3xl font-semibold text-slate-900"><Icon size={28} />{heading}</h1>
           <p className="mt-2 text-sm text-slate-500">Add a title and YouTube link. Shah Times automatically uses the YouTube thumbnail, or you can upload your own.</p>
         </div>
-        <button onClick={() => void load()} disabled={loading} className="inline-flex items-center gap-2 rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60">
-          <RefreshCw size={16} className={loading ? "animate-spin" : ""} /> Refresh
+        <button onClick={() => savedOpen ? void load() : void toggleSaved()} disabled={loading} className="inline-flex items-center gap-2 rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60">
+          <RefreshCw size={16} className={loading ? "animate-spin" : ""} /> {savedOpen ? "Refresh saved list" : `View saved ${kind === "video" ? "videos" : "shorts"}`}
         </button>
       </div>
 
@@ -207,10 +222,10 @@ export default function YoutubeMediaManager({ kind }: { kind: MediaKind }) {
         </div>
       </form>
 
-      <div>
+      {savedOpen && <div>
         <div className="mb-3 flex items-center justify-between">
           <h2 className="text-lg font-semibold text-slate-900">Saved {heading}</h2>
-          <span className="text-sm text-slate-500">{items.length} items</span>
+          <span className="text-sm text-slate-500">{items.length} loaded</span>
         </div>
         {loading ? (
           <div className="flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white py-14 text-sm text-slate-500"><Loader2 className="animate-spin" size={18} />Loading...</div>
@@ -240,7 +255,15 @@ export default function YoutubeMediaManager({ kind }: { kind: MediaKind }) {
             ))}
           </div>
         )}
-      </div>
+        {hasMore && (
+          <div className="flex justify-center pt-4">
+            <button type="button" onClick={() => void load({ append: true })} disabled={loadingMore} className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-700 disabled:opacity-60">
+              {loadingMore && <Loader2 className="animate-spin" size={16} />}
+              {loadingMore ? "Loading..." : "Load 10 more"}
+            </button>
+          </div>
+        )}
+      </div>}
     </section>
   );
 }

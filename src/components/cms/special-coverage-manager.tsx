@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BookOpen, CheckCircle2, ImagePlus, Loader2, Plus, RefreshCw, Save, Search, Star, Trash2, UploadCloud } from "lucide-react";
 
 type NewsOption = {
@@ -26,6 +26,7 @@ type Coverage = {
 export default function SpecialCoverageManager() {
   const [coverages, setCoverages] = useState<Coverage[]>([]);
   const [news, setNews] = useState<NewsOption[]>([]);
+  const [newsLoaded, setNewsLoaded] = useState(false);
   const [title, setTitle] = useState("");
   const [coverImage, setCoverImage] = useState<File | null>(null);
   const [selected, setSelected] = useState<Record<string, string[]>>({});
@@ -35,17 +36,28 @@ export default function SpecialCoverageManager() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+  const [coverageCursor, setCoverageCursor] = useState<string | null>(null);
+  const [coverageHasMore, setCoverageHasMore] = useState(false);
+  const [newsCursor, setNewsCursor] = useState<string | null>(null);
+  const [newsHasMore, setNewsHasMore] = useState(false);
+  const [loadingMoreCoverage, setLoadingMoreCoverage] = useState(false);
+  const [loadingMoreNews, setLoadingMoreNews] = useState(false);
+  const [searchingNews, setSearchingNews] = useState(false);
+  const lastLoadedNewsQuery = useRef<string | null>(null);
 
   async function load() {
     setLoading(true);
     setError("");
     try {
-      const response = await fetch("/api/cms/special-coverage", { cache: "no-store" });
+      const response = await fetch("/api/cms/special-coverage?section=coverages", { cache: "no-store" });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Unable to load special coverage.");
       const nextCoverages = Array.isArray(result.coverages) ? result.coverages : [];
       setCoverages(nextCoverages);
-      setNews(Array.isArray(result.news) ? result.news : []);
+      setCoverageCursor(typeof result.coverageNextCursor === "string" ? result.coverageNextCursor : null);
+      setCoverageHasMore(result.coverageHasMore === true);
+      setNewsCursor(typeof result.newsNextCursor === "string" ? result.newsNextCursor : null);
+      setNewsHasMore(result.newsHasMore === true);
       setSelected((current) => {
         const next = { ...current };
         for (const item of nextCoverages as Coverage[]) {
@@ -65,11 +77,93 @@ export default function SpecialCoverageManager() {
     void load();
   }, []);
 
-  const filteredNews = useMemo(() => {
-    const query = search.trim().toLocaleLowerCase();
-    if (!query) return news;
-    return news.filter((item) => [item.title, item.category, item.summary].join(" ").toLocaleLowerCase().includes(query));
-  }, [news, search]);
+  async function loadMoreCoverages() {
+    if (!coverageCursor || loadingMoreCoverage) return;
+    setLoadingMoreCoverage(true);
+    setError("");
+    try {
+      const params = new URLSearchParams({ section: "coverages", coverageCursor });
+      const response = await fetch(`/api/cms/special-coverage?${params.toString()}`, { cache: "no-store" });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Unable to load more coverage.");
+      const next = Array.isArray(result.coverages) ? result.coverages as Coverage[] : [];
+      setCoverages((current) => [...current, ...next.filter((item) => !current.some((existing) => existing.id === item.id))]);
+      setCoverageCursor(typeof result.coverageNextCursor === "string" ? result.coverageNextCursor : null);
+      setCoverageHasMore(result.coverageHasMore === true);
+      setSelected((current) => {
+        const nextSelected = { ...current };
+        for (const item of next) if (!nextSelected[item.id]) nextSelected[item.id] = item.newsIds ?? [];
+        return nextSelected;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to load more coverage.");
+    } finally {
+      setLoadingMoreCoverage(false);
+    }
+  }
+
+  async function loadNewsPage(queryText = "") {
+    setSearchingNews(true);
+    setError("");
+    try {
+      const params = new URLSearchParams({ section: "news" });
+      if (queryText.trim()) params.set("q", queryText.trim());
+      const response = await fetch(`/api/cms/special-coverage?${params.toString()}`, { cache: "no-store" });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Unable to load news articles.");
+      setNews(Array.isArray(result.news) ? result.news as NewsOption[] : []);
+      setNewsCursor(typeof result.newsNextCursor === "string" ? result.newsNextCursor : null);
+      setNewsHasMore(result.newsHasMore === true);
+      lastLoadedNewsQuery.current = queryText.trim();
+      setNewsLoaded(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to load news articles.");
+    } finally {
+      setSearchingNews(false);
+    }
+  }
+
+  async function toggleManageCoverage(coverageId: string) {
+    if (expandedId === coverageId) {
+      setExpandedId("");
+      return;
+    }
+    setExpandedId(coverageId);
+    if (!newsLoaded) await loadNewsPage(search);
+  }
+
+  async function loadMoreNews() {
+    if (!newsCursor || loadingMoreNews) return;
+    setLoadingMoreNews(true);
+    setError("");
+    try {
+      const params = new URLSearchParams({ section: "news", newsCursor });
+      if (search.trim()) params.set("q", search.trim());
+      const response = await fetch(`/api/cms/special-coverage?${params.toString()}`, { cache: "no-store" });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Unable to load more news.");
+      const next = Array.isArray(result.news) ? result.news as NewsOption[] : [];
+      setNews((current) => [...current, ...next.filter((item) => !current.some((existing) => existing.id === item.id))]);
+      setNewsCursor(typeof result.newsNextCursor === "string" ? result.newsNextCursor : null);
+      setNewsHasMore(result.newsHasMore === true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to load more news.");
+    } finally {
+      setLoadingMoreNews(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!newsLoaded || lastLoadedNewsQuery.current === search.trim()) return;
+
+    const timer = window.setTimeout(() => { void loadNewsPage(search); }, 250);
+    return () => window.clearTimeout(timer);
+    // loadNewsPage is intentionally omitted: this effect reruns only when
+    // search text changes or the first saved-news page has loaded.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [search, newsLoaded]);
+
+  const filteredNews = news;
 
   async function createCoverage(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -95,7 +189,10 @@ export default function SpecialCoverageManager() {
       if (input) input.value = "";
       setMessage(result.message || "Special coverage created.");
       await load();
-      if (result.coverage?.id) setExpandedId(result.coverage.id);
+      if (result.coverage?.id) {
+        setExpandedId(result.coverage.id);
+        if (!newsLoaded) await loadNewsPage(search);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to create coverage.");
     } finally {
@@ -125,8 +222,9 @@ export default function SpecialCoverageManager() {
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Unable to save articles.");
-      setMessage(`${(selected[item.id] ?? []).length} article(s) added to "${item.title}".`);
-      await load();
+      const savedIds = selected[item.id] ?? [];
+      setCoverages((current) => current.map((coverage) => coverage.id === item.id ? { ...coverage, newsIds: savedIds } : coverage));
+      setMessage(`${savedIds.length} article(s) added to "${item.title}".`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to save articles.");
     } finally {
@@ -145,8 +243,14 @@ export default function SpecialCoverageManager() {
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Unable to delete coverage.");
+      setCoverages((current) => current.filter((coverage) => coverage.id !== item.id));
+      setSelected((current) => {
+        const next = { ...current };
+        delete next[item.id];
+        return next;
+      });
+      if (expandedId === item.id) setExpandedId("");
       setMessage(result.message || "Coverage deleted.");
-      await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to delete coverage.");
     }
@@ -217,7 +321,7 @@ export default function SpecialCoverageManager() {
                       <span className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-emerald-700"><CheckCircle2 size={13} />Saved in Firebase</span>
                     </div>
                     <div className="flex gap-2">
-                      <button onClick={() => setExpandedId(open ? "" : item.id)} className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-amber-700 sm:flex-none"><BookOpen size={15} />{open ? "Close articles" : "Manage articles"}</button>
+                      <button onClick={() => void toggleManageCoverage(item.id)} className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-amber-700 sm:flex-none"><BookOpen size={15} />{open ? "Close articles" : "Manage articles"}</button>
                       <button onClick={() => void deleteCoverage(item)} aria-label="Delete coverage" className="rounded-lg border border-red-200 p-2.5 text-red-600 hover:bg-red-50"><Trash2 size={16} /></button>
                     </div>
                   </div>
@@ -236,7 +340,9 @@ export default function SpecialCoverageManager() {
                         <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search news articles..." className="min-w-0 flex-1 bg-transparent text-sm outline-none" />
                       </div>
                       <div className="max-h-80 space-y-2 overflow-y-auto">
-                        {filteredNews.length === 0 ? (
+                        {searchingNews ? (
+                          <div className="flex items-center justify-center gap-2 rounded-lg bg-white p-4 text-sm text-slate-500"><Loader2 size={15} className="animate-spin" />Searching news...</div>
+                        ) : filteredNews.length === 0 ? (
                           <p className="rounded-lg bg-white p-4 text-center text-sm text-slate-500">No news articles found.</p>
                         ) : filteredNews.map((article) => {
                           const checked = selectedIds.includes(article.id);
@@ -252,6 +358,14 @@ export default function SpecialCoverageManager() {
                           );
                         })}
                       </div>
+                      {newsHasMore && (
+                        <div className="mt-3 flex justify-center">
+                          <button type="button" onClick={() => void loadMoreNews()} disabled={loadingMoreNews} className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 disabled:opacity-60">
+                            {loadingMoreNews && <Loader2 className="animate-spin" size={14} />}
+                            {loadingMoreNews ? "Loading..." : "Load 10 more news"}
+                          </button>
+                        </div>
+                      )}
                       <div className="mt-4 flex justify-end">
                         <button onClick={() => void saveArticles(item)} disabled={saving} className="inline-flex items-center gap-2 rounded-xl bg-slate-900 px-5 py-3 text-sm font-semibold text-white disabled:opacity-50">
                           {saving ? <Loader2 className="animate-spin" size={17} /> : <Save size={17} />} Save selected articles
@@ -262,6 +376,14 @@ export default function SpecialCoverageManager() {
                 </article>
               );
             })}
+          </div>
+        )}
+        {!loading && coverageHasMore && (
+          <div className="mt-4 flex justify-center">
+            <button type="button" onClick={() => void loadMoreCoverages()} disabled={loadingMoreCoverage} className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-700 disabled:opacity-60">
+              {loadingMoreCoverage && <Loader2 className="animate-spin" size={16} />}
+              {loadingMoreCoverage ? "Loading..." : "Load 10 more coverage"}
+            </button>
           </div>
         )}
       </div>

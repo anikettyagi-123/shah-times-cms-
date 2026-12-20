@@ -1,8 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "crypto";
-import { FieldValue } from "firebase-admin/firestore";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
+import { unstable_cache } from "next/cache";
 import { getCmsUser } from "@/lib/firebase/session";
 import { adminDb, adminStorage } from "@/lib/firebase/admin";
+import { applyCmsCursor, CMS_PAGE_SIZE, cmsCreatedAtCursor, cmsOrderByCreatedAt, decodeCmsCursor } from "@/lib/cms-pagination";
+import { CMS_CACHE_TAGS, invalidateCmsCache, revalidateWebsiteContent } from "@/lib/cms-cache";
 
 export const runtime = "nodejs";
 
@@ -25,17 +28,73 @@ function serializeDate(value: unknown) {
   return timestamp?.toDate?.()?.toISOString?.() ?? null;
 }
 
-export async function GET() {
-  try {
-    const auth = await requireEditorialUser();
-    if (!auth.user) return auth.response;
+type SpecialCoverageSection = "all" | "coverages" | "news";
 
-    const [coverageSnapshot, newsSnapshot] = await Promise.all([
-      adminDb.collection("specialCoverage").limit(300).get(),
-      adminDb.collection("news").limit(1000).get(),
-    ]);
+function matchesNewsPickerSearch(data: Record<string, unknown>, query: string) {
+  if (!query) return true;
+  return [data.title, data.slug, data.summary, data.category]
+    .map((value) => String(value ?? ""))
+    .join(" ")
+    .toLocaleLowerCase("hi-IN")
+    .includes(query);
+}
 
-    const coverages = coverageSnapshot.docs.map((doc) => {
+async function fetchSpecialNewsPage(newsCursorValue: string, rawQuery: string) {
+  const fields = [
+    "title", "slug", "summary", "imageUrl", "status", "isPublished", "published", "category", "createdAt",
+  ];
+  const collection = adminDb.collection("news");
+  let query = cmsOrderByCreatedAt(collection.select(...fields));
+  query = applyCmsCursor(query, decodeCmsCursor(newsCursorValue || null));
+  const search = rawQuery.trim().toLocaleLowerCase("hi-IN").slice(0, 120);
+  const snapshot = await query.limit(CMS_PAGE_SIZE).get();
+  const news = snapshot.docs
+    .filter((doc) => matchesNewsPickerSearch(doc.data(), search))
+    .map((doc) => {
+      const data = doc.data();
+      return {
+        id: doc.id,
+        title: String(data.title ?? ""),
+        slug: String(data.slug ?? ""),
+        summary: String(data.summary ?? ""),
+        imageUrl: String(data.imageUrl ?? ""),
+        status: String(data.status ?? (data.isPublished === true || data.published === true ? "published" : "draft")),
+        category: String(data.category ?? ""),
+        createdAt: serializeDate(data.createdAt),
+      };
+    });
+  const lastDoc = snapshot.docs[snapshot.docs.length - 1];
+  const hasMore = snapshot.size === CMS_PAGE_SIZE;
+
+  return {
+    news,
+    newsNextCursor: hasMore && lastDoc ? cmsCreatedAtCursor(lastDoc) : null,
+    newsHasMore: Boolean(hasMore && lastDoc),
+  };
+}
+
+async function fetchSpecialCoveragePage(
+  section: SpecialCoverageSection,
+  coverageCursorValue: string,
+  newsCursorValue: string,
+  newsQuery: string,
+) {
+  let coverages: Array<{ id: string; title: string; coverImageUrl: string; newsIds: string[]; active: boolean; createdAt: string | null }> = [];
+  let news: Array<{ id: string; title: string; slug: string; summary: string; imageUrl: string; status: string; category: string; createdAt: string | null }> = [];
+  let coverageNextCursor: string | null = null;
+  let newsNextCursor: string | null = null;
+  let coverageHasMore = false;
+  let newsHasMore = false;
+
+  if (section === "all" || section === "coverages") {
+    let query = cmsOrderByCreatedAt(adminDb.collection("specialCoverage").select(
+      "title", "coverImageUrl", "newsIds", "active", "createdAt",
+    ));
+    query = applyCmsCursor(query, decodeCmsCursor(coverageCursorValue || null));
+    const snapshot = await query.limit(CMS_PAGE_SIZE).get();
+    coverageHasMore = snapshot.size === CMS_PAGE_SIZE;
+    const pageDocs = snapshot.docs;
+    coverages = pageDocs.map((doc) => {
       const data = doc.data();
       return {
         id: doc.id,
@@ -46,26 +105,41 @@ export async function GET() {
         createdAt: serializeDate(data.createdAt),
       };
     });
+    coverageNextCursor = coverageHasMore && pageDocs.length ? cmsCreatedAtCursor(pageDocs[pageDocs.length - 1]) : null;
+  }
 
-    coverages.sort((a, b) => (b.createdAt ? Date.parse(b.createdAt) : 0) - (a.createdAt ? Date.parse(a.createdAt) : 0));
+  if (section === "all" || section === "news") {
+    const newsPage = await fetchSpecialNewsPage(newsCursorValue, newsQuery);
+    news = newsPage.news;
+    newsNextCursor = newsPage.newsNextCursor;
+    newsHasMore = newsPage.newsHasMore;
+  }
 
-    const news = newsSnapshot.docs.map((doc) => {
-      const data = doc.data();
-      return {
-        id: doc.id,
-        title: String(data.title ?? ""),
-        slug: String(data.slug ?? ""),
-        summary: String(data.summary ?? ""),
-        imageUrl: String(data.imageUrl ?? ""),
-        status: String(data.status ?? "draft"),
-        category: String(data.category ?? ""),
-        createdAt: serializeDate(data.createdAt),
-      };
-    });
+  return { coverages, news, coverageNextCursor, newsNextCursor, coverageHasMore, newsHasMore };
+}
 
-    news.sort((a, b) => (b.createdAt ? Date.parse(b.createdAt) : 0) - (a.createdAt ? Date.parse(a.createdAt) : 0));
+const getCachedSpecialCoveragePage = unstable_cache(
+  async (section: SpecialCoverageSection, coverageCursor: string, newsCursor: string, newsQuery: string) =>
+    fetchSpecialCoveragePage(section, coverageCursor, newsCursor, newsQuery),
+  ["shah-times-cms-special-coverage-page-v1"],
+  { revalidate: 45, tags: [CMS_CACHE_TAGS.specialCoverage, CMS_CACHE_TAGS.news] },
+);
 
-    return NextResponse.json({ coverages, news });
+export async function GET(request: NextRequest) {
+  try {
+    const auth = await requireEditorialUser();
+    if (!auth.user) return auth.response;
+    const requestedSection = request.nextUrl.searchParams.get("section") ?? "all";
+    if (!["all", "coverages", "news"].includes(requestedSection)) {
+      return NextResponse.json({ error: "Invalid special coverage section." }, { status: 400 });
+    }
+    const result = await getCachedSpecialCoveragePage(
+      requestedSection as SpecialCoverageSection,
+      request.nextUrl.searchParams.get("coverageCursor") ?? "",
+      request.nextUrl.searchParams.get("newsCursor") ?? "",
+      request.nextUrl.searchParams.get("q") ?? "",
+    );
+    return NextResponse.json(result, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     console.error("Special coverage loading failed:", error);
     return NextResponse.json({ error: "Unable to load special coverage." }, { status: 500 });
@@ -127,6 +201,8 @@ export async function POST(request: NextRequest) {
       updatedAt: FieldValue.serverTimestamp(),
     });
 
+    invalidateCmsCache(CMS_CACHE_TAGS.specialCoverage);
+    await revalidateWebsiteContent("specialCoverage");
     return NextResponse.json({
       success: true,
       coverage: { id: ref.id, title, coverImageUrl, newsIds: [], active: true },
@@ -167,15 +243,30 @@ export async function PATCH(request: NextRequest) {
 
     if (newsIds !== undefined) {
       const uniqueIds = [...new Set(newsIds as string[])];
-      const snapshots = await Promise.all(uniqueIds.map((newsId) => adminDb.collection("news").doc(newsId).get()));
-      if (snapshots.some((snapshot) => !snapshot.exists)) {
+      const foundIds = new Set<string>();
+      // Firestore `in` queries support up to 30 values. Read only the title
+      // field instead of downloading each complete article document.
+      for (let index = 0; index < uniqueIds.length; index += 30) {
+        const chunk = uniqueIds.slice(index, index + 30);
+        if (!chunk.length) continue;
+        const snapshot = await adminDb.collection("news")
+          .where(FieldPath.documentId(), "in", chunk)
+          .select("title")
+          .get();
+        for (const doc of snapshot.docs) foundIds.add(doc.id);
+      }
+      if (foundIds.size !== uniqueIds.length) {
         return NextResponse.json({ error: "One or more selected news articles no longer exist." }, { status: 400 });
       }
     }
 
     const ref = adminDb.collection("specialCoverage").doc(id);
-    const existing = await ref.get();
-    if (!existing.exists) return NextResponse.json({ error: "Special coverage not found." }, { status: 404 });
+    const existing = await adminDb.collection("specialCoverage")
+      .where(FieldPath.documentId(), "==", id)
+      .select("title")
+      .limit(1)
+      .get();
+    if (existing.empty) return NextResponse.json({ error: "Special coverage not found." }, { status: 404 });
 
     const updates: Record<string, unknown> = {
       updatedBy: auth.user.uid,
@@ -186,6 +277,8 @@ export async function PATCH(request: NextRequest) {
     if (active !== undefined) updates.active = active;
 
     await ref.update(updates);
+    invalidateCmsCache(CMS_CACHE_TAGS.specialCoverage);
+    await revalidateWebsiteContent("specialCoverage");
     return NextResponse.json({ success: true, message: "Special coverage updated." });
   } catch (error) {
     console.error("Special coverage update failed:", error);
@@ -203,14 +296,20 @@ export async function DELETE(request: NextRequest) {
     if (!id || id.includes("/")) return NextResponse.json({ error: "Invalid special coverage." }, { status: 400 });
 
     const ref = adminDb.collection("specialCoverage").doc(id);
-    const doc = await ref.get();
-    if (!doc.exists) return NextResponse.json({ error: "Special coverage not found." }, { status: 404 });
+    const doc = await adminDb.collection("specialCoverage")
+      .where(FieldPath.documentId(), "==", id)
+      .select("coverImagePath")
+      .limit(1)
+      .get();
+    if (doc.empty) return NextResponse.json({ error: "Special coverage not found." }, { status: 404 });
 
-    const imagePath = doc.data()?.coverImagePath;
+    const imagePath = doc.docs[0].get("coverImagePath");
     await ref.delete();
     if (imagePath) {
       try { await adminStorage.bucket().file(String(imagePath)).delete(); } catch {}
     }
+    invalidateCmsCache(CMS_CACHE_TAGS.specialCoverage);
+    await revalidateWebsiteContent("specialCoverage");
     return NextResponse.json({ success: true, message: "Special coverage deleted." });
   } catch (error) {
     console.error("Special coverage deletion failed:", error);

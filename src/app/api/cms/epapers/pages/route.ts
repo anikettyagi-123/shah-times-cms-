@@ -1,6 +1,7 @@
 
 import { NextRequest, NextResponse } from "next/server";
-import { FieldValue } from "firebase-admin/firestore";
+import { FieldPath, FieldValue } from "firebase-admin/firestore";
+import { CMS_CACHE_TAGS, invalidateCmsCache, revalidateWebsiteContent } from "@/lib/cms-cache";
 import { getCmsUser } from "@/lib/firebase/session";
 import { adminDb, adminStorage } from "@/lib/firebase/admin";
 
@@ -120,16 +121,20 @@ export async function GET(request: NextRequest) {
     }
 
     const epaperRef = adminDb.collection("epapers").doc(epaperId);
-    const epaperSnapshot = await epaperRef.get();
+    const epaperSnapshot = await adminDb.collection("epapers")
+      .where(FieldPath.documentId(), "==", epaperId)
+      .select("title", "pdfUrl", "storagePath", "status", "createdBy")
+      .limit(1)
+      .get();
 
-    if (!epaperSnapshot.exists) {
+    if (epaperSnapshot.empty) {
       return NextResponse.json(
         { error: "E-paper not found." },
         { status: 404 }
       );
     }
 
-    const epaper = epaperSnapshot.data() ?? {};
+    const epaper = epaperSnapshot.docs[0].data() ?? {};
 
     if (!canAccessEpaper(user, epaper)) {
       return NextResponse.json(
@@ -141,19 +146,32 @@ export async function GET(request: NextRequest) {
     const pagesSnapshot = await epaperRef
       .collection("pages")
       .orderBy("pageNumber", "asc")
+      .select("pageNumber", "previewUrl", "storagePath", "clippingCount", "publicClippings")
       .get();
 
-    const pages = await Promise.all(
-      pagesSnapshot.docs.map(async (pageDoc) => {
-        const pageData = pageDoc.data();
+    // New pages keep a compact clipping summary on the page document. This
+    // avoids one subcollection read per page. Older pages transparently fall
+    // back to their existing clippings subcollection until they are re-saved.
+    const pages = await Promise.all(pagesSnapshot.docs.map(async (pageDoc) => {
+      const pageData = pageDoc.data();
+      let clippings: ClippingInput[];
 
-        const clippingSnapshot = await pageDoc.ref
-          .collection("clippings")
+      if (Array.isArray(pageData.publicClippings)) {
+        clippings = pageData.publicClippings.map((clip: Record<string, unknown>, index: number) => ({
+          id: String(clip.id ?? `legacy-${index}`),
+          x: Number(clip.x ?? 0),
+          y: Number(clip.y ?? 0),
+          width: Number(clip.width ?? 0),
+          height: Number(clip.height ?? 0),
+          imageUrl: String(clip.imageUrl ?? ""),
+          storagePath: String(clip.storagePath ?? ""),
+        }));
+      } else {
+        const clippingSnapshot = await pageDoc.ref.collection("clippings")
+          .select("x", "y", "width", "height", "imageUrl", "storagePath")
           .get();
-
-        const clippings = clippingSnapshot.docs.map((clippingDoc) => {
+        clippings = clippingSnapshot.docs.map((clippingDoc) => {
           const data = clippingDoc.data();
-
           return {
             id: clippingDoc.id,
             x: Number(data.x ?? 0),
@@ -164,16 +182,16 @@ export async function GET(request: NextRequest) {
             storagePath: String(data.storagePath ?? ""),
           };
         });
+      }
 
-        return {
-          pageNumber: Number(pageData.pageNumber ?? 0),
-          previewUrl: String(pageData.previewUrl ?? ""),
-          storagePath: String(pageData.storagePath ?? ""),
-          clippingCount: clippings.length,
-          clippings,
-        };
-      })
-    );
+      return {
+        pageNumber: Number(pageData.pageNumber ?? 0),
+        previewUrl: String(pageData.previewUrl ?? ""),
+        storagePath: String(pageData.storagePath ?? ""),
+        clippingCount: Number(pageData.clippingCount ?? clippings.length),
+        clippings,
+      };
+    }));
 
     return NextResponse.json({
       success: true,
@@ -332,16 +350,20 @@ export async function POST(request: NextRequest) {
     }
 
     const epaperRef = adminDb.collection("epapers").doc(epaperId);
-    const epaperSnapshot = await epaperRef.get();
+    const epaperSnapshot = await adminDb.collection("epapers")
+      .where(FieldPath.documentId(), "==", epaperId)
+      .select("status", "createdBy")
+      .limit(1)
+      .get();
 
-    if (!epaperSnapshot.exists) {
+    if (epaperSnapshot.empty) {
       return NextResponse.json(
         { error: "E-paper not found." },
         { status: 404 }
       );
     }
 
-    const epaper = epaperSnapshot.data() ?? {};
+    const epaper = epaperSnapshot.docs[0].data() ?? {};
 
     if (!canAccessEpaper(user, epaper)) {
       return NextResponse.json(
@@ -373,10 +395,15 @@ export async function POST(request: NextRequest) {
       .collection("pages")
       .doc(`page-${pageNumber}`);
 
-    const [oldPage, oldClippings] = await Promise.all([
-      pageRef.get(),
-      pageRef.collection("clippings").get(),
+    const [oldPageSnapshot, oldClippings] = await Promise.all([
+      epaperRef.collection("pages")
+        .where(FieldPath.documentId(), "==", pageRef.id)
+        .select("storagePath")
+        .limit(1)
+        .get(),
+      pageRef.collection("clippings").select("storagePath").get(),
     ]);
+    const oldPage = oldPageSnapshot.docs[0] ?? null;
 
     const oldClippingPaths = new Set<string>();
 
@@ -388,13 +415,23 @@ export async function POST(request: NextRequest) {
       }
     });
 
-    const oldPagePath = oldPage.data()?.storagePath;
+    const oldPagePath = oldPage?.get("storagePath");
 
     const batch = adminDb.batch();
 
     const pageUpdate: Record<string, unknown> = {
       pageNumber,
       clippingCount: clippings.length,
+      publicClippings: clippings.map((item) => ({
+        id: item.id,
+        x: item.x,
+        y: item.y,
+        width: item.width,
+        height: item.height,
+        imageUrl: item.imageUrl,
+        storagePath: item.storagePath,
+        updatedAt: new Date().toISOString(),
+      })),
       updatedBy: user.uid,
       updatedAt: FieldValue.serverTimestamp(),
     };
@@ -431,6 +468,8 @@ export async function POST(request: NextRequest) {
     });
 
     await batch.commit();
+    invalidateCmsCache(CMS_CACHE_TAGS.epapers);
+    const websiteRevalidated = await revalidateWebsiteContent("epaper");
 
     // Clean up old clipping images after the Firestore update succeeds.
     // Keep the original PDF and any unchanged page preview.
@@ -465,6 +504,7 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({
       success: true,
+      websiteRevalidated,
       pageNumber,
       clippingCount: clippings.length,
       message:

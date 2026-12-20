@@ -3,6 +3,7 @@ import "server-only";
 
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
+import { FieldPath } from "firebase-admin/firestore";
 import { adminAuth, adminDb } from "@/lib/firebase/admin";
 
 export type CmsRole = "admin" | "verifier" | "reporter";
@@ -28,12 +29,14 @@ export async function getCmsUser(): Promise<CmsUser | null> {
       true
     );
 
-    const userDoc = await adminDb
+    const userSnapshot = await adminDb
       .collection("users")
-      .doc(decoded.uid)
+      .where(FieldPath.documentId(), "==", decoded.uid)
+      .select("name", "role", "status", "reporterDesignation", "reporterBio")
+      .limit(1)
       .get();
-
-    if (!userDoc.exists) return null;
+    const userDoc = userSnapshot.docs[0];
+    if (!userDoc) return null;
 
     const data = userDoc.data();
 

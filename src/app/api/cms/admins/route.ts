@@ -21,7 +21,7 @@ export async function GET() {
     const auth = await requireAdmin();
     if (!auth.user) return auth.response;
 
-    const snapshot = await adminDb.collection("users").where("role", "==", "admin").get();
+    const snapshot = await adminDb.collection("users").where("role", "==", "admin").select("name", "email", "status").get();
     const admins = snapshot.docs.map((doc) => {
       const data = doc.data();
       return {

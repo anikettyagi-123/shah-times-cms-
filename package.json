@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "backfill:cms-indexes": "node scripts/backfill-public-news-index.mjs"
   },
   "dependencies": {
     "@hookform/resolvers": "^7.0.12",

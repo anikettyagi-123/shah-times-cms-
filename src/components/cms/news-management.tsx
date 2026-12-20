@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   CalendarDays,
   Edit3,
@@ -83,60 +83,70 @@ export default function NewsManagement({
   const [busyId, setBusyId] = useState("");
   const [savingViewCountId, setSavingViewCountId] = useState("");
   const [viewCountDrafts, setViewCountDrafts] = useState<Record<string, string>>({});
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [editingLoadId, setEditingLoadId] = useState("");
 
-  async function load() {
-    setLoading(true);
+  async function load(options: { append?: boolean; query?: string } = {}) {
+    const append = options.append === true;
+    const query = (options.query ?? search).trim();
+    if (append && !nextCursor) return;
+    if (append) setLoadingMore(true);
+    else setLoading(true);
     setError("");
     try {
-      const response = await fetch(`/api/cms/news?scope=${scope}`, { cache: "no-store" });
+      const params = new URLSearchParams({ scope });
+      if (query) params.set("q", query);
+      if (append && nextCursor) params.set("cursor", nextCursor);
+      const response = await fetch(`/api/cms/news?${params.toString()}`, { cache: "no-store" });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Unable to load articles.");
 
       const nextItems: ManagedNews[] = Array.isArray(result.items)
         ? result.items.map((item: ManagedNews) => ({
             ...item,
-            viewCount: Number.isSafeInteger(item.viewCount) && item.viewCount >= 0
-              ? item.viewCount
-              : 0,
+            viewCount: Number.isSafeInteger(item.viewCount) && item.viewCount >= 0 ? item.viewCount : 0,
           }))
         : [];
 
-      setItems(nextItems);
-      setViewCountDrafts(
-        Object.fromEntries(nextItems.map((item) => [item.id, String(item.viewCount)]))
-      );
+      setItems((current) => append ? [...current, ...nextItems.filter((item) => !current.some((existing) => existing.id === item.id))] : nextItems);
+      setViewCountDrafts((current) => ({
+        ...(append ? current : {}),
+        ...Object.fromEntries(nextItems.map((item) => [item.id, String(item.viewCount)])),
+      }));
+      setNextCursor(typeof result.nextCursor === "string" ? result.nextCursor : null);
+      setHasMore(result.hasMore === true);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to load articles.");
     } finally {
       setLoading(false);
+      setLoadingMore(false);
     }
   }
 
   useEffect(() => {
-    // Reload when the selected view changes.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    void load();
+    const timer = window.setTimeout(() => { void load({ append: false, query: search }); }, search.trim() ? 250 : 0);
+    return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scope]);
+  }, [scope, search]);
 
-  const filtered = useMemo(() => {
-    const query = search.trim().toLocaleLowerCase();
-    if (!query) return items;
-    return items.filter((item) =>
-      [
-        item.title,
-        item.summary,
-        item.category,
-        item.authorName,
-        displayReporter(item),
-        item.location ?? "",
-        item.slug,
-      ]
-        .join(" ")
-        .toLocaleLowerCase()
-        .includes(query)
-    );
-  }, [items, search]);
+  async function loadFullArticle(item: ManagedNews) {
+    setEditingLoadId(item.id);
+    setError("");
+    try {
+      const response = await fetch(`/api/cms/news?id=${encodeURIComponent(item.id)}`, { cache: "no-store" });
+      const result = await response.json();
+      if (!response.ok || !result.item) throw new Error(result.error || "Unable to open this article.");
+      onEdit(result.item as ManagedNews);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to open this article.");
+    } finally {
+      setEditingLoadId("");
+    }
+  }
+
+  const filtered = items;
 
   async function changeStatus(item: ManagedNews, status: "published" | "draft") {
     const action = status === "published" ? "publish" : "move back to drafts";
@@ -224,7 +234,7 @@ export default function NewsManagement({
           <h1 className="mt-1 text-3xl font-semibold text-slate-900">{heading}</h1>
           <p className="mt-2 text-sm text-slate-500">Review every article, edit its content, manage website view counts, publish drafts or delete records from Firebase.</p>
         </div>
-        <button onClick={() => void load()} disabled={loading} className="inline-flex items-center gap-2 rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60">
+        <button onClick={() => void load({ append: false })} disabled={loading} className="inline-flex items-center gap-2 rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60">
           <RefreshCw size={16} className={loading ? "animate-spin" : ""} /> Refresh
         </button>
       </div>
@@ -232,7 +242,7 @@ export default function NewsManagement({
       <div className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3">
         <Search size={18} className="text-slate-400" />
         <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search headline, category, reporter, location..." className="min-w-0 flex-1 bg-transparent text-sm outline-none" />
-        <span className="text-xs text-slate-400">{filtered.length} articles</span>
+        <span className="text-xs text-slate-400">{filtered.length} loaded</span>
       </div>
 
       {error && <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">{error}</div>}
@@ -244,6 +254,17 @@ export default function NewsManagement({
           <Newspaper className="mx-auto text-slate-300" size={32} />
           <h2 className="mt-3 font-semibold text-slate-800">No articles found</h2>
           <p className="mt-1 text-sm text-slate-500">Try another search or add a news article.</p>
+          {hasMore && (
+            <button
+              type="button"
+              onClick={() => void load({ append: true })}
+              disabled={loadingMore}
+              className="mt-4 inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+            >
+              {loadingMore && <Loader2 className="animate-spin" size={16} />}
+              {loadingMore ? "Loading..." : "Load 10 more"}
+            </button>
+          )}
         </div>
       ) : (
         <div className="space-y-3">
@@ -356,8 +377,8 @@ export default function NewsManagement({
                 </div>
 
                 <div className="flex shrink-0 flex-wrap items-center gap-2 sm:max-w-52 sm:justify-end">
-                  <button onClick={() => onEdit(item)} disabled={busy || savingViews} className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-3 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-700 disabled:opacity-50">
-                    <Edit3 size={15} /> Edit
+                  <button onClick={() => void loadFullArticle(item)} disabled={busy || savingViews || editingLoadId === item.id} className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-3 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-700 disabled:opacity-50">
+                    {editingLoadId === item.id ? <Loader2 className="animate-spin" size={15} /> : <Edit3 size={15} />} Edit
                   </button>
                   {published ? (
                     <button onClick={() => void changeStatus(item, "draft")} disabled={busy || savingViews} className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 px-3 py-2.5 text-sm font-semibold text-slate-700 disabled:opacity-50">
@@ -375,6 +396,19 @@ export default function NewsManagement({
               </article>
             );
           })}
+          {hasMore && (
+            <div className="flex justify-center pt-3">
+              <button
+                type="button"
+                onClick={() => void load({ append: true })}
+                disabled={loadingMore}
+                className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+              >
+                {loadingMore && <Loader2 className="animate-spin" size={16} />}
+                {loadingMore ? "Loading..." : "Load 10 more"}
+              </button>
+            </div>
+          )}
         </div>
       )}
     </section>
