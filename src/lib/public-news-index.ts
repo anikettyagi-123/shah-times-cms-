@@ -12,6 +12,52 @@ function slugify(value: string): string {
     .slice(0, 120);
 }
 
+/**
+ * Convert both legacy string tags and CMS tag objects ({ id, name }) into
+ * the plain names consumed by the public website's tag pages.
+ */
+function normalizeTagNames(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+
+  const names = value
+    .map((item: unknown) => {
+      if (typeof item === "string") return item.trim();
+      if (item && typeof item === "object" && "name" in item) {
+        const name = (item as { name?: unknown }).name;
+        return typeof name === "string" ? name.trim() : "";
+      }
+      return "";
+    })
+    .filter((name): name is string => Boolean(name));
+
+  return names.filter((name, index, all) =>
+    all.findIndex((other) =>
+      other.toLocaleLowerCase("hi-IN") === name.toLocaleLowerCase("hi-IN")
+    ) === index
+  );
+}
+
+/**
+ * Keep tag IDs as strings while tolerating either string IDs or { id, name }
+ * objects. This avoids dropping IDs if an older/newer CMS path uses objects.
+ */
+function normalizeTagIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+
+  const ids = value
+    .map((item: unknown) => {
+      if (typeof item === "string") return item.trim();
+      if (item && typeof item === "object" && "id" in item) {
+        const id = (item as { id?: unknown }).id;
+        return typeof id === "string" ? id.trim() : "";
+      }
+      return "";
+    })
+    .filter((id): id is string => Boolean(id));
+
+  return [...new Set(ids)];
+}
+
 export function isPubliclyPublished(data: Record<string, unknown>): boolean {
   const status = String(data.status ?? "").trim().toLowerCase();
   return PUBLISHED_STATUSES.has(status) || data.isPublished === true || data.published === true;
@@ -38,6 +84,8 @@ export async function syncPublicNewsIndex(
   const summary = String(data.summary ?? "");
   const createdAt = data.createdAt ?? FieldValue.serverTimestamp();
   const publishedAt = data.publishedAt ?? createdAt;
+  const storedTagIds = normalizeTagIds(data.tagIds);
+  const tagIds = storedTagIds.length > 0 ? storedTagIds : normalizeTagIds(data.tags);
 
   await indexRef.set({
     id: newsId,
@@ -49,8 +97,8 @@ export async function syncPublicNewsIndex(
     categorySlug: String(data.categorySlug ?? slugify(category)),
     summary,
     summaryHtml: String(data.summaryHtml ?? ""),
-    tags: Array.isArray(data.tags) ? data.tags.filter((value: unknown) => typeof value === "string") : [],
-    tagIds: Array.isArray(data.tagIds) ? data.tagIds.filter((value: unknown) => typeof value === "string") : [],
+    tags: normalizeTagNames(data.tags),
+    tagIds,
     imageUrl: String(data.imageUrl ?? ""),
     location: String(data.location ?? ""),
     reporterName: String(data.reporterName ?? data.reporterProfile?.name ?? ""),
