@@ -92,7 +92,10 @@ async function uploadDirectly(path: string, file: Blob, contentType: string) {
   await auth.currentUser.getIdToken(true);
 
   const fileRef = storageRef(storage, path);
-  const task = uploadBytesResumable(fileRef, file, { contentType });
+ const task = uploadBytesResumable(fileRef, file, {
+  contentType,
+  cacheControl: "public, max-age=31536000, immutable",
+});
 
   await new Promise<void>((resolve, reject) => {
     task.on("state_changed", undefined, reject, () => resolve());
